@@ -1,0 +1,86 @@
+"""Turn Claude's text reply into a checked dict. Pure functions, no I/O."""
+from __future__ import annotations
+
+import json
+
+MAX_TITLE_LEN = 60
+MIN_HASHTAGS = 3
+MAX_HASHTAGS = 5
+
+
+def extract_json(text: str) -> dict:
+    """Return the first {...} object in `text`. Tolerates ```json fences and leading chatter.
+    Raises ValueError if there is no JSON object."""
+    start = text.find("{")
+    while start != -1:
+        try:
+            obj, _ = json.JSONDecoder().raw_decode(text, start)
+        except json.JSONDecodeError:
+            start = text.find("{", start + 1)
+            continue
+        if isinstance(obj, dict):
+            return obj
+        start = text.find("{", start + 1)
+    raise ValueError("reply did not contain a JSON object")
+
+
+def validate(data: dict, streamer: str) -> list[str]:
+    """Return a list of human-readable problems. Empty list = valid."""
+    errors: list[str] = []
+
+    title = data.get("title")
+    if not isinstance(title, str) or not title.strip():
+        errors.append("title must be a non-empty string")
+    elif len(title.strip()) > MAX_TITLE_LEN:
+        errors.append(f"title is {len(title.strip())} characters, max is {MAX_TITLE_LEN}")
+
+    caption = data.get("caption")
+    if not isinstance(caption, str) or not caption.strip():
+        errors.append("caption must be a non-empty string")
+    elif streamer.lower() not in caption.lower():
+        errors.append(f'caption must credit the streamer, e.g. "🎥 twitch.tv/{streamer}"')
+
+    tags = data.get("hashtags")
+    if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
+        errors.append("hashtags must be a list of strings")
+    else:
+        if not MIN_HASHTAGS <= len(tags) <= MAX_HASHTAGS:
+            errors.append(f"hashtags must have {MIN_HASHTAGS}-{MAX_HASHTAGS} items, got {len(tags)}")
+        bad = [t for t in tags if not t.startswith("#") or " " in t.strip() or len(t.strip()) < 2]
+        if bad:
+            errors.append(f'every hashtag must start with "#" and have no spaces, bad: {bad}')
+
+    score = data.get("virality_score")
+    if isinstance(score, bool) or not isinstance(score, (int, float)):
+        errors.append("virality_score must be a number")
+    elif not 1 <= score <= 10:
+        errors.append(f"virality_score must be between 1 and 10, got {score}")
+
+    reason = data.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        errors.append("reason must be a non-empty string")
+
+    if not isinstance(data.get("spoiler"), bool):
+        errors.append("spoiler must be true or false")
+
+    return errors
+
+
+def parse_reply(text: str, streamer: str) -> tuple[dict | None, list[str]]:
+    """Extract + validate. Returns (clean_data, []) on success or (None, errors) on failure."""
+    try:
+        data = extract_json(text)
+    except ValueError as e:
+        return None, [str(e)]
+    errors = validate(data, streamer)
+    if errors:
+        return None, errors
+    clean = {
+        "title": data["title"].strip(),
+        "caption": data["caption"].strip(),
+        "hashtags": [t.strip() for t in data["hashtags"]],
+        "virality_score": float(data["virality_score"]),
+        "reason": " ".join(data["reason"].split()),  # force one line
+        "spoiler": data["spoiler"],
+    }
+    return clean, []

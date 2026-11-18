@@ -1,0 +1,153 @@
+"""Writer stage: EDITED clip -> title, caption, hashtags, virality score -> WRITTEN / REJECTED / FAILED.
+
+Flow:
+  1. load the clip, check status + streamer permission
+  2. ask Claude (or the canned offline replies) for strict JSON
+  3. validate it; if invalid, tell Claude the exact errors and ask ONCE more
+  4. decide: spoiler or low score -> REJECTED, else WRITTEN (fields are saved either way)
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+
+import anthropic
+
+from clipbot import db
+from clipbot.config import Config
+from clipbot.models import Clip, ClipStatus
+from clipbot.writer.canned import canned_reply
+from clipbot.writer.parse import parse_reply
+from clipbot.writer.prompt import SYSTEM_PROMPT, build_retry_message, build_user_message
+
+__all__ = ["write_clip"]
+
+log = logging.getLogger(__name__)
+
+# Thinking tokens count toward max_tokens, so leave room above the ~200-token JSON reply.
+MAX_TOKENS = 2000
+EFFORT = "low"                 # short, judgement-light task; keeps cost and latency down
+RETRY_BACKOFF_SECONDS = 3.0    # wait before retrying a failed API call (tests set this to 0)
+
+# Tests replace this with a function that returns a fake client.
+_client_factory = anthropic.AsyncAnthropic
+
+
+class WriterError(Exception):
+    """Something went wrong talking to Claude (already logged with details)."""
+
+
+async def write_clip(clip_id: str, cfg: Config, *, offline: bool = False) -> ClipStatus:
+    clip = db.get_clip(cfg.db_path, clip_id)
+    if clip is None:
+        log.error("writer: clip %s not found", clip_id)
+        return ClipStatus.FAILED
+    if clip.status != ClipStatus.EDITED:
+        # Don't touch the row: it belongs to another stage right now.
+        log.error("writer: clip %s has status %s, expected edited", clip_id, clip.status.value)
+        return ClipStatus.FAILED
+
+    streamer = cfg.streamer(clip.streamer)
+    if streamer is None or streamer.permission is not True:
+        return _fail(cfg, clip_id, f"no permission for streamer {clip.streamer}")
+
+    if offline:
+        ask = _offline_asker(clip)
+    else:
+        if not cfg.secrets.anthropic_api_key:
+            return _fail(cfg, clip_id, "ANTHROPIC_API_KEY is not set (add it to .env, or run with offline=True)")
+        client = _client_factory(api_key=cfg.secrets.anthropic_api_key)
+        ask = _claude_asker(client, cfg.writer_model)
+
+    try:
+        result = await _get_valid_result(clip, ask)
+    except WriterError as e:
+        return _fail(cfg, clip_id, str(e))
+
+    return _decide_and_save(cfg, clip, result)
+
+
+# ---------- getting a valid reply ----------
+
+async def _get_valid_result(clip: Clip, ask) -> dict:
+    """`ask(messages) -> reply text`. Tries once, then retries once with the validation errors."""
+    messages = [{"role": "user", "content": build_user_message(clip)}]
+    errors: list[str] = []
+    for attempt in (1, 2):
+        reply = await ask(messages)
+        result, errors = parse_reply(reply, clip.streamer)
+        if result is not None:
+            return result
+        log.warning("writer: clip %s attempt %d invalid reply: %s", clip.id, attempt, "; ".join(errors))
+        messages += [
+            {"role": "assistant", "content": reply},
+            {"role": "user", "content": build_retry_message(errors)},
+        ]
+    raise WriterError("invalid reply twice: " + "; ".join(errors))
+
+
+def _claude_asker(client, model: str):
+    async def ask(messages: list[dict]) -> str:
+        response = await _create_with_retry(client, model, messages)
+        if getattr(response, "stop_reason", None) == "refusal":
+            raise WriterError("Claude declined to answer (stop_reason=refusal)")
+        return "".join(b.text for b in response.content if getattr(b, "type", None) == "text")
+    return ask
+
+
+async def _create_with_retry(client, model: str, messages: list[dict]):
+    """One API call, retried once after a short pause if it errors."""
+    for attempt in (1, 2):
+        try:
+            return await client.messages.create(
+                model=model,
+                max_tokens=MAX_TOKENS,
+                system=SYSTEM_PROMPT,
+                messages=messages,
+                output_config={"effort": EFFORT},
+            )
+        except anthropic.APIError as e:
+            log.warning("writer: Claude API error (attempt %d/2): %s", attempt, e)
+            if attempt == 2:
+                raise WriterError(f"Claude API failed twice: {e}") from e
+            await asyncio.sleep(RETRY_BACKOFF_SECONDS)
+
+
+def _offline_asker(clip: Clip):
+    async def ask(messages: list[dict]) -> str:
+        return canned_reply(clip)
+    return ask
+
+
+# ---------- decision ----------
+
+def _decide_and_save(cfg: Config, clip: Clip, result: dict) -> ClipStatus:
+    reason = result["reason"]
+    score = result["virality_score"]
+    min_score = cfg.thresholds.min_virality
+
+    if result["spoiler"]:
+        status = ClipStatus.REJECTED
+        reason = f"spoiler: {reason}"
+    elif score < min_score:
+        status = ClipStatus.REJECTED
+    else:
+        status = ClipStatus.WRITTEN
+
+    db.update_status(
+        cfg.db_path, clip.id, status,
+        title=result["title"],
+        caption=result["caption"],
+        hashtags=result["hashtags"],
+        virality_score=score,
+        reason=reason,
+    )
+    log.info("writer: clip %s score=%.1f (min %.1f) spoiler=%s -> %s | %s | reason: %s",
+             clip.id, score, min_score, result["spoiler"], status.value, result["title"], reason)
+    return status
+
+
+def _fail(cfg: Config, clip_id: str, why: str) -> ClipStatus:
+    log.error("writer: clip %s failed: %s", clip_id, why)
+    db.update_status(cfg.db_path, clip_id, ClipStatus.FAILED, reason=f"writer: {why}")
+    return ClipStatus.FAILED
