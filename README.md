@@ -1,3 +1,128 @@
 # ClipBot
 
-Twitch -> vertical shorts pipeline. Setup in progress.
+Watches Twitch chat, clips the moments when chat explodes, turns them into vertical shorts with
+burned-in captions, writes a title/caption with Claude, and puts them in a phone-friendly review
+queue. You approve, it uploads to YouTube Shorts (TikTok/Reels: download + copy caption, post by hand).
+
+```
+detector ─▶ editor ─▶ writer ─▶ review queue (dashboard) ─▶ you approve ─▶ YouTube Shorts
+```
+Stages only talk through the `status` column in SQLite. See [clipbot/CONTRACTS.md](clipbot/CONTRACTS.md).
+
+| Folder | What it does |
+|---|---|
+| `clipbot/detector/` | Anonymous Twitch IRC, chat-spike z-score + hype signals, Helix Create Clip, yt-dlp download |
+| `clipbot/editor/` | ffmpeg 1080x1920 (gameplay top / facecam bottom, or blurred bg), whisper captions, loudnorm, ≤45s |
+| `clipbot/writer/` | Claude writes title, caption, hashtags, virality score; rejects low scores and spoilers |
+| `clipbot/publisher/` | FastAPI dashboard, YouTube upload, kill switch, daily cap, permission checks, Telegram ping |
+| `main.py` | Runs everything together, or `--dry-run` with zero network |
+| `scripts/` | `tune_thresholds.py` (suggest thresholds from your decisions), `log_views.py` |
+
+## 1. Install (macOS)
+
+```bash
+brew install python@3.12 ffmpeg-full yt-dlp
+cd "~/Projects/Claude code/clipbot"
+python3.12 -m venv venv
+./venv/bin/pip install -r requirements.txt
+cp .env.example .env
+```
+`ffmpeg-full` is needed (plain `ffmpeg` from Homebrew can't burn in captions).
+The first run downloads the whisper "base" model (~140 MB) once.
+
+Check everything works offline:
+```bash
+./venv/bin/pytest -q
+./venv/bin/python main.py --dry-run
+```
+
+## 2. Twitch (detector)
+
+1. Go to https://dev.twitch.tv/console/apps → **Register Your Application**.
+   - OAuth Redirect URL: `http://localhost:3000`
+   - Category: Application Integration, Client type: Confidential
+2. Copy the **Client ID** and create a **Client Secret** → put them in `.env` as
+   `TWITCH_CLIENT_ID` / `TWITCH_CLIENT_SECRET`.
+3. Get a user token with the `clips:edit` scope (easiest with the Twitch CLI):
+   ```bash
+   brew install twitchdev/twitch/twitch-cli
+   twitch configure          # paste client id + secret
+   twitch token -u -s "clips:edit"
+   ```
+   Put the access token in `TWITCH_USER_TOKEN` and the refresh token in `TWITCH_REFRESH_TOKEN`.
+   ClipBot refreshes expired tokens in memory and logs a warning telling you to update `.env`.
+4. In `config.yaml`, add streamers. **Only streamers with `permission: true` are ever watched or posted.**
+   Get their OK in writing first.
+   ```yaml
+   streamers:
+     - twitch_login: somestreamer
+       permission: true
+       min_viewers: 500
+       facecam: {x: 1440, y: 780, w: 480, h: 300}   # webcam rect in the 1920x1080 stream; omit for blurred layout
+   ```
+   To find the facecam rect: screenshot their stream at 1920x1080 and read the box's pixel coordinates.
+
+## 3. Claude (writer)
+
+Put your key from https://console.anthropic.com/ in `ANTHROPIC_API_KEY`. Model is set in
+`config.yaml` (`writer_model: claude-sonnet-5-5`).
+
+## 4. YouTube Shorts (publisher)
+
+1. https://console.cloud.google.com/ → new project → **APIs & Services → Library** → enable
+   **YouTube Data API v3**.
+2. **OAuth consent screen** → External → add your Google account as a **test user**.
+3. **Credentials → Create credentials → OAuth client ID → Desktop app** → download the JSON,
+   save it in the repo root as `client_secret.json` (gitignored).
+4. Log in once (opens a browser, saves `youtube_token.json`, also gitignored):
+   ```bash
+   ./venv/bin/python -m clipbot.publisher.youtube --auth
+   ```
+Notes: the default API quota allows about 6 uploads a day (each upload costs 1,600 of 10,000 units).
+Videos uploaded from an **unverified** Google project are locked to private until you pass Google's
+YouTube API audit (Cloud console → "YouTube API Services – Audit and Quota Extension form").
+
+## 5. Optional: Telegram ping
+
+Create a bot with @BotFather, put the token in `TELEGRAM_BOT_TOKEN`, message your bot once, then
+get your chat id from `https://api.telegram.org/bot<TOKEN>/getUpdates` → `TELEGRAM_CHAT_ID`.
+
+## 6. Run it live
+
+```bash
+./venv/bin/python main.py --host 0.0.0.0     # detector + pipeline + dashboard
+```
+Open `http://localhost:8000`, or from your phone on the same Wi-Fi `http://<your-mac-ip>:8000`
+(find the IP with `ipconfig getifaddr en0`). The dashboard has no login, so only use `0.0.0.0` on a
+network you trust.
+
+Dashboard only (e.g. to review on a different day): `./venv/bin/python -m clipbot.publisher --host 0.0.0.0`
+Demo the dashboard with fake clips: `./venv/bin/python -m clipbot.publisher --fixtures`
+
+## Safety switches
+
+| Switch | Where | Default |
+|---|---|---|
+| Auto-post without review | `auto_post` in config.yaml | `false` |
+| Max posts per day (UTC) | `daily_post_cap` | 5 |
+| Stop ALL posting now | `touch KILL` (delete the file to resume) | off |
+| Streamer permission | `permission: true` per streamer | `false` |
+
+Rejected/blocked clips stay in the DB; nothing is deleted. Logs go to `logs/clipbot.log`.
+
+## Tuning from real data
+
+Every approve/reject you click is stored in the `feedback` table. Log views on posted clips with
+`./venv/bin/python scripts/log_views.py <clip_id> <views>`. After ~10+ decisions:
+```bash
+./venv/bin/python scripts/tune_thresholds.py
+```
+It prints suggested `min_virality` and `spike_zscore` values; edit `config.yaml` yourself.
+
+## Handy commands
+
+```bash
+./venv/bin/python -m clipbot.detector --replay fixtures/chat_replay.log --video fixtures/sample_stream.mp4
+./venv/bin/python -m clipbot.editor fixtures/sample_stream.mp4 --streamer somestreamer
+./venv/bin/python -m clipbot.writer --transcript "NO WAY he jumped the bridge" --streamer someone --offline
+```
