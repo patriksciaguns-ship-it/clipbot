@@ -33,7 +33,7 @@ thresholds:
   min_unique_chatters: 8
   min_hype_ratio: 0.3
 
-daily_post_cap: 5
+daily_post_cap: 20          # total across ALL YouTube channels (safety net); each channel also has its own cap below
 auto_post: false            # keep false: every clip goes through the dashboard first
 kill_switch_path: KILL      # `touch KILL` stops all posting immediately
 db_path: clipbot.db
@@ -41,5 +41,25 @@ clips_dir: clips
 writer_model: claude-sonnet-5-5
 
 enable_youtube: true      # uploads to YouTube Shorts only when you tap Approve
+
+# Each clip goes to the channel whose `streamers` list has its streamer.
+# A channel with no `streamers` list is the catch-all for everyone not listed elsewhere.
+# Log each one in once:  ./venv/bin/python -m clipbot.publisher.youtube --auth --channel <name>
+# See all of them:       ./venv/bin/python -m clipbot.publisher.youtube --list
+# Google allows ~6 uploads/day per Google Cloud project, shared by every channel using that
+# project's client_secret file. Give busy channels their own project (own client_secret_X.json).
+youtube_channels:
+  - name: main
+    client_secrets_file: client_secret.json
+    token_file: youtube_token.json
+    daily_cap: 5
+    # no streamers list = catch-all: gets every streamer not assigned to another channel
+
+  # Template for a new channel (remove the # in front of each line and fill in):
+  # - name: channel2
+  #   client_secrets_file: client_secret_2.json
+  #   token_file: youtube_token_2.json
+  #   daily_cap: 5
+  #   streamers: [xqc, jasontheween]
 enable_tiktok: false        # stub until TikTok Content Posting API approval
 enable_instagram: false     # stub until Instagram Graph API approval

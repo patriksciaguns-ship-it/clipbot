@@ -81,6 +81,27 @@ Notes: the default API quota allows about 6 uploads a day (each upload costs 1,6
 Videos uploaded from an **unverified** Google project are locked to private until you pass Google's
 YouTube API audit (Cloud console → "YouTube API Services – Audit and Quota Extension form").
 
+### More YouTube channels
+
+Each channel is an entry under `youtube_channels` in `config.yaml`. A clip goes to the channel whose
+`streamers` list contains its streamer; a channel without a `streamers` list is the catch-all.
+
+1. Google allows about 6 uploads a day **per Google Cloud project**, shared by every channel that
+   uses that project's key file. For each extra channel that should post ~5/day, repeat steps 1-3
+   above in a **new project** and save its key file as e.g. `client_secret_2.json`.
+   (Add the channel's Google account as a test user in that project.)
+2. Add the channel to `config.yaml` (template is in the file) with its own `token_file`.
+3. Log it in. In the browser, pick the right account **and** the right channel:
+   ```bash
+   ./venv/bin/python -m clipbot.publisher.youtube --auth --channel channel2
+   ./venv/bin/python -m clipbot.publisher.youtube --list     # who's logged in, caps, routing
+   ```
+4. Restart ClipBot. The review page shows which channel each clip goes to and each channel's count today.
+
+One Google account can own several channels (YouTube "brand accounts"): create them at
+youtube.com/channel_switcher, then pick the channel during step 3.
+Don't upload the same clip to several channels; YouTube treats that as spam.
+
 ## 5. Optional: Telegram ping
 
 Create a bot with @BotFather, put the token in `TELEGRAM_BOT_TOKEN`, message your bot once, then

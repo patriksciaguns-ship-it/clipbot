@@ -36,6 +36,15 @@ DEFAULT_UPLOADERS: dict[str, Uploader] = {
 _in_flight: set[str] = set()
 
 
+def _platform_key(name: str, clip: Clip, cfg: Config) -> str:
+    """platform_urls key: 'youtube:<channel>' for YouTube so per-channel caps can be counted."""
+    if name == "youtube":
+        channel = cfg.channel_for(clip.streamer)
+        if channel is not None:
+            return safety.youtube_key(channel)
+    return name
+
+
 def enabled_platforms(cfg: Config) -> list[str]:
     flags = {"youtube": cfg.enable_youtube, "tiktok": cfg.enable_tiktok, "instagram": cfg.enable_instagram}
     return [name for name, on in flags.items() if on]
@@ -95,9 +104,10 @@ async def _publish(clip_id: str, cfg: Config, uploaders: dict[str, Uploader]) ->
         if uploader is None:
             log.warning("no uploader for platform %s, skipping", name)
             continue
+        key = _platform_key(name, clip, cfg)
         try:
-            urls[name] = await _upload_with_retry(name, uploader, clip, cfg)
-            log.info("clip %s posted to %s: %s", clip_id, name, urls[name])
+            urls[key] = await _upload_with_retry(name, uploader, clip, cfg)
+            log.info("clip %s posted to %s: %s", clip_id, key, urls[key])
         except NotImplementedError as e:
             log.warning("skipping %s: %s", name, e)
         except Exception as e:

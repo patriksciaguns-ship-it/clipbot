@@ -151,13 +151,28 @@ def _banners(cfg: Config, msg: str) -> str:
     auto = "ON (safe clips post without review)" if cfg.auto_post else "OFF"
     count = safety.posts_today(cfg)
     cap_class = "bad" if count >= cfg.daily_post_cap else "ok"
-    out.append(f'<div class="stats"><span class="pill">Auto-post: {auto}</span>'
-               f'<span class="pill {cap_class}">Posted today: {count}/{cfg.daily_post_cap}</span></div>')
+    pills = [f'<span class="pill">Auto-post: {auto}</span>',
+             f'<span class="pill {cap_class}">Posted today: {count}/{cfg.daily_post_cap}</span>']
+    if cfg.enable_youtube:
+        for ch in cfg.channels():
+            n = safety.posts_today_on(cfg, ch)
+            cls = "bad" if n >= ch.daily_cap or not Path(ch.token_file).exists() else "ok"
+            note = "" if Path(ch.token_file).exists() else " (not logged in)"
+            pills.append(f'<span class="pill {cls}">{esc(ch.name)}: {n}/{ch.daily_cap}{note}</span>')
+    out.append(f'<div class="stats">{"".join(pills)}</div>')
     return "\n".join(out)
 
 
 def _hashtag_text(clip: Clip) -> str:
     return " ".join("#" + h.lstrip("#") for h in clip.hashtags if h.strip("# "))
+
+
+def _channel_label(clip: Clip, cfg: Config) -> str:
+    if not cfg.enable_youtube:
+        return ""
+    channel = cfg.channel_for(clip.streamer)
+    target = esc(channel.name) if channel else "no channel!"
+    return f' <span class="muted">→ {target}</span>'
 
 
 def _card(clip: Clip, cfg: Config) -> str:
@@ -171,7 +186,7 @@ def _card(clip: Clip, cfg: Config) -> str:
 <article class="card" id="clip-{cid}">
   <video controls playsinline preload="metadata" src="/media/{cid}"></video>
   <div class="meta">
-    <span class="streamer">{esc(clip.streamer)}</span>
+    <span class="streamer">{esc(clip.streamer)}{_channel_label(clip, cfg)}</span>
     <span class="score">{score}</span>
   </div>
   <p class="reason">{esc(clip.reason)}</p>

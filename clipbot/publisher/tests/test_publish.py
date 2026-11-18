@@ -18,7 +18,7 @@ async def test_posts_approved_clip(cfg, make_clip, uploader):
     stored = db.get_clip(cfg.db_path, clip.id)
     assert stored.status == ClipStatus.POSTED
     assert stored.posted_at is not None
-    assert stored.platform_urls == {"youtube": "https://youtube.com/shorts/vid1"}
+    assert stored.platform_urls == {"youtube:main": "https://youtube.com/shorts/vid1"}
 
 
 # ---------- daily cap ----------
@@ -136,4 +136,4 @@ async def test_stub_platforms_are_skipped(cfg, make_clip, uploader):
     clip = make_clip()
     status = await publish(clip.id, cfg, uploaders={**posting.DEFAULT_UPLOADERS, "youtube": uploader})
     assert status == ClipStatus.POSTED
-    assert set(db.get_clip(cfg.db_path, clip.id).platform_urls) == {"youtube"}
+    assert set(db.get_clip(cfg.db_path, clip.id).platform_urls) == {"youtube:main"}

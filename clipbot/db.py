@@ -179,6 +179,15 @@ def count_posted_since(db_path: str | Path, since: datetime) -> int:
     return row[0]
 
 
+def get_posted_since(db_path: str | Path, since: datetime) -> list[Clip]:
+    with connect(db_path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM clips WHERE status = ? AND posted_at >= ?",
+            (ClipStatus.POSTED.value, since.isoformat()),
+        ).fetchall()
+    return [_from_row(r) for r in rows]
+
+
 def log_feedback(db_path: str | Path, clip_id: str, decision: str, value: float | None = None,
                  note: str | None = None) -> None:
     with connect(db_path) as conn:

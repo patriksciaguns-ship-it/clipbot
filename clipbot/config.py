@@ -50,10 +50,24 @@ class Secrets:
 
 
 @dataclass
+class YouTubeChannel:
+    name: str                                   # your own short label, e.g. "main", "gta-clips-2"
+    client_secrets_file: str = "client_secret.json"   # OAuth client from a Google Cloud project
+    token_file: str = "youtube_token.json"      # written by `python -m clipbot.publisher.youtube --auth --channel NAME`
+    daily_cap: int = 5
+    streamers: list[str] = field(default_factory=list)  # Twitch logins routed here; empty = catch-all
+
+    @property
+    def is_catch_all(self) -> bool:
+        return not self.streamers
+
+
+@dataclass
 class Config:
     streamers: list[StreamerConfig] = field(default_factory=list)
     thresholds: Thresholds = field(default_factory=Thresholds)
-    daily_post_cap: int = 5
+    youtube_channels: list[YouTubeChannel] = field(default_factory=list)
+    daily_post_cap: int = 5                     # total posts per day across ALL channels (safety net)
     auto_post: bool = False
     kill_switch_path: str = "KILL"
     db_path: str = "clipbot.db"
@@ -79,6 +93,23 @@ class Config:
     def kill_switch_on(self) -> bool:
         return Path(self.kill_switch_path).exists()
 
+    def channels(self) -> list[YouTubeChannel]:
+        """Configured channels, or one 'main' channel built from .env if none are listed."""
+        if self.youtube_channels:
+            return self.youtube_channels
+        return [YouTubeChannel("main", self.secrets.youtube_client_secrets_file,
+                               self.secrets.youtube_token_file, daily_cap=self.daily_post_cap)]
+
+    def channel(self, name: str) -> YouTubeChannel | None:
+        return next((c for c in self.channels() if c.name == name), None)
+
+    def channel_for(self, streamer_login: str) -> YouTubeChannel | None:
+        """The channel that owns this streamer, else the first catch-all channel, else None."""
+        login = streamer_login.lower()
+        chans = self.channels()
+        owner = next((c for c in chans if login in (s.lower() for s in c.streamers)), None)
+        return owner or next((c for c in chans if c.is_catch_all), None)
+
 
 def load_config(path: str | Path = "config.yaml", env_file: str | Path | None = ".env") -> Config:
     if env_file and Path(env_file).exists():
@@ -91,8 +122,13 @@ def load_config(path: str | Path = "config.yaml", env_file: str | Path | None = 
         streamers.append(StreamerConfig(**s, facecam=Crop(**crop) if crop else None))
 
     thresholds = Thresholds(**(raw.pop("thresholds", {}) or {}))
+    channels = [YouTubeChannel(**c) for c in raw.pop("youtube_channels", []) or []]
+    names = [c.name for c in channels]
+    if len(names) != len(set(names)):
+        raise ValueError(f"youtube_channels names must be unique, got {names}")
     secrets = Secrets(**{
         name: os.environ.get(name.upper(), default.default)
         for name, default in Secrets.__dataclass_fields__.items()
     })
-    return Config(streamers=streamers, thresholds=thresholds, secrets=secrets, **raw)
+    return Config(streamers=streamers, thresholds=thresholds, youtube_channels=channels,
+                  secrets=secrets, **raw)
