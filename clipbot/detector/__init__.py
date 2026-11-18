@@ -125,17 +125,19 @@ async def _run_live(cfg: Config, stop: asyncio.Event | None) -> None:
         return
     helix = Helix(cfg.secrets, env_file=".env" if Path(".env").exists() else None)
     watcher = asyncio.create_task(_watch_chat(cfg, helix, channels))
+    resumer = asyncio.create_task(resume_unfinished(cfg, helix))
     try:
         if stop is None:
             await watcher
         else:
             await stop.wait()
     finally:
-        watcher.cancel()
-        try:
-            await watcher
-        except asyncio.CancelledError:
-            pass  # expected: we just cancelled it ourselves
+        for task in (watcher, resumer):
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass  # expected: we just cancelled it ourselves
         await helix.aclose()
         log.info("detector stopped")
 
@@ -190,14 +192,35 @@ async def handle_trigger(cfg: Config, helix: Helix, trig: Trigger) -> None:
         twitch_id = await helix.create_clip(user_id)
         db.update_clip(cfg.db_path, clip.id, twitch_clip_id=twitch_id)
         await helix.sleep(CLIP_READY_WAIT_SECONDS)
-        info = await helix.wait_for_clip(twitch_id, timeout=CLIP_POLL_TIMEOUT_SECONDS)
-        if info is None:
-            _fail(cfg, clip.id, f"Twitch clip {twitch_id} never appeared")
-            return
-        url = info.get("url") or f"https://clips.twitch.tv/{twitch_id}"
-        dest = await download_clip(url, cfg.raw_dir / f"{clip.id}.mp4")
-        db.update_status(cfg.db_path, clip.id, ClipStatus.DOWNLOADED,
-                         raw_path=str(dest), source_url=url, twitch_clip_id=twitch_id)
     except Exception as e:
         log.exception("clipping %s failed", trig.channel)
         _fail(cfg, clip.id, f"{type(e).__name__}: {e}")
+        return
+    await _download_twitch_clip(cfg, helix, clip.id, twitch_id)
+
+
+async def _download_twitch_clip(cfg: Config, helix: Helix, clip_id: str, twitch_id: str) -> None:
+    """Wait for an existing Twitch clip, download it, set status downloaded. Never raises."""
+    try:
+        info = await helix.wait_for_clip(twitch_id, timeout=CLIP_POLL_TIMEOUT_SECONDS)
+        if info is None:
+            _fail(cfg, clip_id, f"Twitch clip {twitch_id} never appeared")
+            return
+        url = info.get("url") or f"https://clips.twitch.tv/{twitch_id}"
+        dest = await download_clip(url, cfg.raw_dir / f"{clip_id}.mp4")
+        db.update_status(cfg.db_path, clip_id, ClipStatus.DOWNLOADED,
+                         raw_path=str(dest), source_url=url, twitch_clip_id=twitch_id)
+    except Exception as e:
+        log.exception("downloading Twitch clip %s failed", twitch_id)
+        _fail(cfg, clip_id, f"{type(e).__name__}: {e}")
+
+
+async def resume_unfinished(cfg: Config, helix: Helix) -> None:
+    """After a crash/restart, finish clips stuck at 'detected' instead of losing them."""
+    for clip in db.get_by_status(cfg.db_path, ClipStatus.DETECTED):
+        if clip.twitch_clip_id:
+            log.info("resuming clip %s (%s, Twitch clip %s) after restart",
+                     clip.id, clip.streamer, clip.twitch_clip_id)
+            await _download_twitch_clip(cfg, helix, clip.id, clip.twitch_clip_id)
+        else:
+            _fail(cfg, clip.id, "interrupted before the Twitch clip was created")
