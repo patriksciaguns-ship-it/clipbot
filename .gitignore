@@ -1,0 +1,25 @@
+# secrets
+.env
+.env.*
+!.env.example
+*token*.json
+client_secret*.json
+credentials*.json
+*.pickle
+# data
+*.db
+*.db-journal
+*.sqlite
+clips/
+logs/
+*.log
+kill_switch
+KILL
+# python
+__pycache__/
+*.pyc
+venv/
+.venv/
+.pytest_cache/
+*.egg-info/
+.DS_Store
