@@ -22,7 +22,55 @@ streamers:
     min_viewers: 1000                              # offline when set up: no facecam measured yet
   - twitch_login: hasanabi
     permission: true
-    min_viewers: 1000                              # offline when set up: no facecam measured yet
+    min_viewers: 1000
+    facecam: {x: 1180, y: 660, w: 740, h: 370}    # measured 2026-11-18, bottom-right
+  # --- added 2026-11-18 (GTA 6 launch) ---
+  - twitch_login: theburntpeanut
+    permission: true
+    min_viewers: 1000                              # cartoon avatar, no real cam -> blurred layout
+  - twitch_login: zackrawrr
+    permission: true
+    min_viewers: 1000
+    facecam: {x: 0, y: 0, w: 486, h: 414}         # top-left
+  - twitch_login: ohnepixel
+    permission: true
+    min_viewers: 1000
+    facecam: {x: 120, y: 700, w: 380, h: 380}     # bottom-left (cutout cam, approximate)
+  - twitch_login: caseoh_
+    permission: true
+    min_viewers: 1000
+    facecam: {x: 0, y: 136, w: 404, h: 298}       # left
+  - twitch_login: jynxzi
+    permission: true
+    min_viewers: 1000
+    facecam: {x: 0, y: 464, w: 464, h: 346}       # left
+  - twitch_login: stableronaldo
+    permission: true
+    min_viewers: 1000
+    facecam: {x: 40, y: 500, w: 380, h: 280}      # left (cutout cam, approximate)
+  - twitch_login: ishowspeed
+    permission: true
+    min_viewers: 1000
+    facecam: {x: 0, y: 460, w: 386, h: 240}       # left
+  - twitch_login: lirik
+    permission: true
+    min_viewers: 1000                              # no cam on stream -> blurred layout
+  - twitch_login: lacy
+    permission: true
+    min_viewers: 1000
+    facecam: {x: 0, y: 0, w: 494, h: 276}         # top-left
+  - twitch_login: quin69
+    permission: true
+    min_viewers: 1000
+    facecam: {x: 0, y: 0, w: 384, h: 286}         # top-left
+  - twitch_login: vanosscrew
+    permission: true
+    min_viewers: 1000
+    facecam: {x: 1352, y: 60, w: 568, h: 316}     # top-right (group cam)
+  - twitch_login: darkviperau
+    permission: true
+    min_viewers: 1000
+    facecam: {x: 1560, y: 186, w: 326, h: 210}    # top-right
 
 thresholds:
   spike_zscore: 3.0
@@ -49,17 +97,17 @@ enable_youtube: true      # uploads to YouTube Shorts only when you tap Approve
 # Google allows ~6 uploads/day per Google Cloud project, shared by every channel using that
 # project's client_secret file. Give busy channels their own project (own client_secret_X.json).
 youtube_channels:
-  - name: main
+  - name: main                       # your first channel (Google project "clipbot")
     client_secrets_file: client_secret.json
     token_file: youtube_token.json
     daily_cap: 5
-    # no streamers list = catch-all: gets every streamer not assigned to another channel
+    # no streamers list = catch-all: kaicenat, jasontheween, ishowspeed, caseoh_, jynxzi, lacy,
+    # stableronaldo, theburntpeanut and anyone added later without a channel
 
-  # Template for a new channel (remove the # in front of each line and fill in):
-  # - name: channel2
-  #   client_secrets_file: client_secret_2.json
-  #   token_file: youtube_token_2.json
-  #   daily_cap: 5
-  #   streamers: [xqc, jasontheween]
-enable_tiktok: false        # stub until TikTok Content Posting API approval
-enable_instagram: false     # stub until Instagram Graph API approval
+  - name: channel2                   # Google project "clipbot-ch2"
+    client_secrets_file: client_secret_ch2.json
+    token_file: youtube_token_ch2.json
+    daily_cap: 5
+    streamers: [xqc, asmongold, zackrawrr, hasanabi, ohnepixel, lirik, quin69, vanosscrew, darkviperau]
+
+  # Spare Google projects already set up if you ever add channels: client_secret_ch3.json, client_secret_ch4.json

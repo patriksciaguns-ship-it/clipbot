@@ -15,6 +15,8 @@ def setup_channels(cfg, tmp_path):
         YouTubeChannel("rest", token_file=str(tmp_path / "rest.json"), daily_cap=5),
     ]
     cfg.daily_post_cap = 50
+    for ch in cfg.youtube_channels:
+        (tmp_path / f"{ch.name}.json").write_text("{}")  # fake login
 
 
 _made = [0]
@@ -74,3 +76,11 @@ def test_legacy_youtube_key_counts_for_first_channel(cfg):
                 platform_urls={"youtube": "https://youtube.com/shorts/old"})
     db.insert_clip(cfg.db_path, clip)
     assert safety.posts_today_on(cfg, cfg.channels()[0]) == 1
+
+
+def test_channel_not_logged_in_waits_instead_of_failing(cfg, tmp_path):
+    setup_channels(cfg, tmp_path)
+    (tmp_path / "b.json").unlink()
+    clip = approved(cfg, "streamer_b")
+    ok, why = safety.can_post(clip, cfg)
+    assert not ok and "isn't logged in" in why

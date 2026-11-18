@@ -61,6 +61,9 @@ def can_post(clip: Clip | None, cfg: Config, *, require_approved: bool = True) -
         channel = cfg.channel_for(clip.streamer)
         if channel is None:
             return False, f"no YouTube channel set up for '{clip.streamer}' (add them to youtube_channels)"
+        if not Path(channel.token_file).exists():
+            return False, (f"channel '{channel.name}' isn't logged in yet; run: "
+                           f"python -m clipbot.publisher.youtube --auth --channel {channel.name}")
         on_channel = posts_today_on(cfg, channel)
         if on_channel >= channel.daily_cap:
             return False, f"channel '{channel.name}' daily cap reached ({on_channel}/{channel.daily_cap})"
