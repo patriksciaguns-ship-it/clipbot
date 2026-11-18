@@ -1,7 +1,7 @@
 """Tiny Twitch Helix client: just the 4 calls the detector needs.
 
 Handles:
-- 401 -> refresh the user token once (kept in memory only) and retry
+- 401 -> refresh the user token once, save it to .env (if env_file is given) and retry
 - 429 -> wait until the Ratelimit-Reset time (or back off) and retry
 """
 from __future__ import annotations
@@ -26,7 +26,9 @@ class HelixError(Exception):
 
 
 class Helix:
-    def __init__(self, secrets: Secrets, client: httpx.AsyncClient | None = None, sleep=asyncio.sleep):
+    def __init__(self, secrets: Secrets, client: httpx.AsyncClient | None = None, sleep=asyncio.sleep,
+                 env_file: str | None = None):
+        self.env_file = env_file           # where refreshed tokens get saved (None = memory only)
         self.client_id = secrets.twitch_client_id
         self.client_secret = secrets.twitch_client_secret
         self.token = secrets.twitch_user_token
@@ -119,8 +121,16 @@ class Helix:
         body = resp.json()
         self.token = body["access_token"]
         self.refresh_token = body.get("refresh_token", self.refresh_token)
-        log.warning("Twitch token refreshed (kept in memory only). "
-                    "Update TWITCH_USER_TOKEN / TWITCH_REFRESH_TOKEN in .env before the next restart.")
+        if not self.env_file:
+            log.warning("Twitch token refreshed (kept in memory only).")
+            return
+        try:
+            from dotenv import set_key
+            set_key(self.env_file, "TWITCH_USER_TOKEN", self.token, quote_mode="never")
+            set_key(self.env_file, "TWITCH_REFRESH_TOKEN", self.refresh_token, quote_mode="never")
+            log.info("Twitch token refreshed and saved to %s", self.env_file)
+        except OSError:
+            log.exception("Twitch token refreshed but saving to %s failed; it's kept in memory", self.env_file)
 
 
 def _rate_limit_delay(resp: httpx.Response, attempt: int) -> float:

@@ -39,16 +39,17 @@ Check everything works offline:
 ## 2. Twitch (detector)
 
 1. Go to https://dev.twitch.tv/console/apps → **Register Your Application**.
-   - OAuth Redirect URL: `https://localhost:3000` (Twitch requires https; nothing has to run there)
+   - OAuth Redirect URL: `https://localhost:3000` (required by the form, not actually used)
    - Category: Application Integration, Client type: Confidential
 2. Copy the **Client ID** and create a **Client Secret** → put them in `.env` as
    `TWITCH_CLIENT_ID` / `TWITCH_CLIENT_SECRET`.
-3. Log in once to get a token with the `clips:edit` scope (saved straight into `.env`):
+3. Log in once to get a token with the `clips:edit` scope:
    ```bash
    ./venv/bin/python scripts/twitch_auth.py
    ```
-   After you approve, the browser shows "can't connect": copy the address bar URL into the script.
-   ClipBot refreshes expired tokens in memory and logs a warning telling you to update `.env`.
+   Open the link it prints, click **Authorize**, done: tokens are saved into `.env`.
+   Tokens expire every few hours; ClipBot refreshes them automatically and saves the new ones to `.env`.
+   Clips are created under this Twitch account, so follow the streamers you watch.
 4. In `config.yaml`, add streamers. **Only streamers with `permission: true` are ever watched or posted.**
    Get their OK in writing first.
    ```yaml

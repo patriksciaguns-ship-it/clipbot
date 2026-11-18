@@ -123,7 +123,7 @@ async def _run_live(cfg: Config, stop: asyncio.Event | None) -> None:
     if not channels:
         log.warning("no streamers with permission: true in config, detector has nothing to do")
         return
-    helix = Helix(cfg.secrets)
+    helix = Helix(cfg.secrets, env_file=".env" if Path(".env").exists() else None)
     watcher = asyncio.create_task(_watch_chat(cfg, helix, channels))
     try:
         if stop is None:
