@@ -159,6 +159,21 @@ async def run_dry(base: Config) -> bool:
     return ok
 
 
+def single_instance_lock():
+    """Exit if another live ClipBot is already running (two bots = double clips and uploads).
+    The OS releases the lock automatically when this process exits, even after a crash."""
+    import fcntl
+
+    handle = open(ROOT / "logs" / "clipbot.lock", "w")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise SystemExit("ClipBot is already running. Stop the other one first (Ctrl+C in its window).")
+    handle.write(str(os.getpid()))
+    handle.flush()
+    return handle  # keep a reference so the lock stays held
+
+
 def _ffprobe() -> str:
     full = Path("/opt/homebrew/opt/ffmpeg-full/bin/ffprobe")
     return os.environ.get("FFPROBE_BIN") or (str(full) if full.exists() else "ffprobe")
@@ -183,6 +198,7 @@ def main() -> None:
     if args.dry_run:
         raise SystemExit(0 if asyncio.run(run_dry(cfg)) else 1)
 
+    lock = single_instance_lock()
     db.init_db(cfg.db_path)
     cfg.raw_dir.mkdir(parents=True, exist_ok=True)
     cfg.edited_dir.mkdir(parents=True, exist_ok=True)
