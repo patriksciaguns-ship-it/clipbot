@@ -1,0 +1,28 @@
+# ClipBot behaviour. Secrets go in .env, never here.
+
+streamers:
+  # Only streamers with permission: true are ever watched, clipped or posted.
+  - twitch_login: example_streamer
+    permission: false
+    min_viewers: 500
+    facecam: {x: 1440, y: 780, w: 480, h: 300}   # source pixels (1920x1080); delete line for blurred-bg layout
+
+thresholds:
+  spike_zscore: 3.0
+  cooldown_seconds: 120
+  min_virality: 6
+  window_seconds: 10
+  baseline_seconds: 300
+  min_unique_chatters: 8
+  min_hype_ratio: 0.3
+
+daily_post_cap: 5
+auto_post: false            # keep false: every clip goes through the dashboard first
+kill_switch_path: KILL      # `touch KILL` stops all posting immediately
+db_path: clipbot.db
+clips_dir: clips
+writer_model: claude-sonnet-5-5
+
+enable_youtube: true
+enable_tiktok: false        # stub until TikTok Content Posting API approval
+enable_instagram: false     # stub until Instagram Graph API approval

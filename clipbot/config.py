@@ -1,0 +1,98 @@
+"""Loads config.yaml (behaviour) + .env (secrets) into one typed Config object."""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import yaml
+from dotenv import load_dotenv
+
+
+@dataclass
+class Crop:
+    x: int
+    y: int
+    w: int
+    h: int
+
+
+@dataclass
+class StreamerConfig:
+    twitch_login: str
+    permission: bool = False          # never clip/post a streamer without explicit permission
+    facecam: Crop | None = None       # crop rect in the SOURCE video (pixels); None = blurred-bg layout
+    min_viewers: int = 0
+
+
+@dataclass
+class Thresholds:
+    spike_zscore: float = 3.0         # msgs/10s must be this many std-devs above the 5-min baseline
+    cooldown_seconds: int = 120       # per channel, after a trigger
+    min_virality: float = 6.0         # writer auto-rejects below this
+    window_seconds: int = 10
+    baseline_seconds: int = 300
+    min_unique_chatters: int = 8      # in the spike window (stops one spammer triggering)
+    min_hype_ratio: float = 0.3       # share of window messages that contain a hype signal
+
+
+@dataclass
+class Secrets:
+    twitch_client_id: str = ""
+    twitch_client_secret: str = ""
+    twitch_user_token: str = ""       # needs clips:edit scope
+    twitch_refresh_token: str = ""
+    anthropic_api_key: str = ""
+    youtube_client_secrets_file: str = "client_secret.json"
+    youtube_token_file: str = "youtube_token.json"
+    telegram_bot_token: str = ""
+    telegram_chat_id: str = ""
+
+
+@dataclass
+class Config:
+    streamers: list[StreamerConfig] = field(default_factory=list)
+    thresholds: Thresholds = field(default_factory=Thresholds)
+    daily_post_cap: int = 5
+    auto_post: bool = False
+    kill_switch_path: str = "KILL"
+    db_path: str = "clipbot.db"
+    clips_dir: str = "clips"
+    writer_model: str = "claude-sonnet-5-5"
+    enable_youtube: bool = True
+    enable_tiktok: bool = False
+    enable_instagram: bool = False
+    secrets: Secrets = field(default_factory=Secrets)
+
+    @property
+    def raw_dir(self) -> Path:
+        return Path(self.clips_dir) / "raw"
+
+    @property
+    def edited_dir(self) -> Path:
+        return Path(self.clips_dir) / "edited"
+
+    def streamer(self, login: str) -> StreamerConfig | None:
+        login = login.lower()
+        return next((s for s in self.streamers if s.twitch_login.lower() == login), None)
+
+    def kill_switch_on(self) -> bool:
+        return Path(self.kill_switch_path).exists()
+
+
+def load_config(path: str | Path = "config.yaml", env_file: str | Path | None = ".env") -> Config:
+    if env_file and Path(env_file).exists():
+        load_dotenv(env_file)
+    raw = yaml.safe_load(Path(path).read_text()) or {}
+
+    streamers = []
+    for s in raw.pop("streamers", []) or []:
+        crop = s.pop("facecam", None)
+        streamers.append(StreamerConfig(**s, facecam=Crop(**crop) if crop else None))
+
+    thresholds = Thresholds(**(raw.pop("thresholds", {}) or {}))
+    secrets = Secrets(**{
+        name: os.environ.get(name.upper(), default.default)
+        for name, default in Secrets.__dataclass_fields__.items()
+    })
+    return Config(streamers=streamers, thresholds=thresholds, secrets=secrets, **raw)

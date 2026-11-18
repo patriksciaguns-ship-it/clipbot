@@ -1,0 +1,20 @@
+# core
+pyyaml>=6.0
+python-dotenv>=1.0
+httpx>=0.27
+# detector
+websockets>=12.0
+yt-dlp>=2024.8.6
+# editor
+faster-whisper>=1.0
+# writer
+anthropic>=0.40
+# publisher
+fastapi>=0.110
+uvicorn>=0.29
+python-multipart>=0.0.9
+google-api-python-client>=2.120
+google-auth-oauthlib>=1.2
+# tests
+pytest>=8.0
+pytest-asyncio>=0.23
