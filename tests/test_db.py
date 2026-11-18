@@ -36,4 +36,4 @@ def test_dedupe_45s_window(cfg):
 def test_load_config_example():
     c = load_config("config.yaml", env_file=None)
     assert c.auto_post is False
-    assert c.streamers[0].facecam.w == 480
+    assert all(s.twitch_login for s in c.streamers)

@@ -2,10 +2,27 @@
 
 streamers:
   # Only streamers with permission: true are ever watched, clipped or posted.
-  - twitch_login: example_streamer
-    permission: false
-    min_viewers: 500
-    facecam: {x: 1440, y: 780, w: 480, h: 300}   # source pixels (1920x1080); delete line for blurred-bg layout
+  # facecam = webcam rectangle in the 1920x1080 stream (x, y from top-left, width, height).
+  # Streamers move their cam sometimes: if a clip's bottom half shows game instead of a face, re-measure.
+  # No facecam line = blurred-background layout.
+  - twitch_login: kaicenat
+    permission: true
+    min_viewers: 1000
+    facecam: {x: 0, y: 432, w: 392, h: 220}       # measured 2026-11-18, bottom-left
+  - twitch_login: xqc
+    permission: true
+    min_viewers: 1000
+    facecam: {x: 0, y: 540, w: 368, h: 292}       # measured 2026-11-18, bottom-left
+  - twitch_login: jasontheween
+    permission: true
+    min_viewers: 1000
+    facecam: {x: 1492, y: 482, w: 368, h: 284}    # measured 2026-11-18, right side
+  - twitch_login: asmongold
+    permission: true
+    min_viewers: 1000                              # offline when set up: no facecam measured yet
+  - twitch_login: hasanabi
+    permission: true
+    min_viewers: 1000                              # offline when set up: no facecam measured yet
 
 thresholds:
   spike_zscore: 3.0
@@ -23,6 +40,6 @@ db_path: clipbot.db
 clips_dir: clips
 writer_model: claude-sonnet-5-5
 
-enable_youtube: true
+enable_youtube: false     # videos are made ready; you post them yourself
 enable_tiktok: false        # stub until TikTok Content Posting API approval
 enable_instagram: false     # stub until Instagram Graph API approval
