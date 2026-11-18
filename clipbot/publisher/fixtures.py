@@ -28,9 +28,19 @@ FIXTURE_CLIPS = [
 ]
 
 
+DRY_RUN_EDITED = Path(__file__).resolve().parents[2] / "dryrun" / "clips" / "edited"
+
+
 def make_video(path: Path, *, real: bool = False) -> None:
-    """Write a tiny mp4. real=True uses ffmpeg (2s 1080x1920 test pattern) if it's installed."""
+    """Write a demo mp4. real=True prefers the real short made by `main.py --dry-run`,
+    then an ffmpeg test pattern, then placeholder bytes."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    if real:
+        made = sorted(DRY_RUN_EDITED.glob("*.mp4"), key=lambda p: p.stat().st_mtime)
+        if made:
+            shutil.copyfile(made[-1], path)
+            return
+        log.info("no dry-run short found; run `python main.py --dry-run` for a realistic demo video")
     ffmpeg = shutil.which("ffmpeg") or ("/opt/homebrew/bin/ffmpeg" if Path("/opt/homebrew/bin/ffmpeg").exists() else None)
     if real and ffmpeg:
         cmd = [ffmpeg, "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=1080x1920:rate=30",
