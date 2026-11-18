@@ -40,6 +40,6 @@ db_path: clipbot.db
 clips_dir: clips
 writer_model: claude-sonnet-5-5
 
-enable_youtube: false     # videos are made ready; you post them yourself
+enable_youtube: true      # uploads to YouTube Shorts only when you tap Approve
 enable_tiktok: false        # stub until TikTok Content Posting API approval
 enable_instagram: false     # stub until Instagram Graph API approval
