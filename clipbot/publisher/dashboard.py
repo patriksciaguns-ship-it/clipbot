@@ -1,0 +1,319 @@
+"""Review dashboard: a phone-friendly page to watch, edit, approve or reject clips.
+
+Plain FastAPI + HTML strings. Every piece of clip text is passed through `esc()` (html.escape)
+because titles/captions come from an LLM and chat.
+"""
+from __future__ import annotations
+
+import html
+import logging
+from pathlib import Path
+from urllib.parse import quote
+
+from fastapi import BackgroundTasks, FastAPI, Form, HTTPException
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+
+from clipbot import db
+from clipbot.config import Config
+from clipbot.models import Clip, ClipStatus
+from clipbot.publisher import safety
+from clipbot.publisher.posting import Uploader, publish
+
+log = logging.getLogger(__name__)
+
+TITLE_MAX = 60
+CAPTION_MAX = 2000
+RECENT_LIMIT = 10
+# Clips the Approve button works on. APPROVED/FAILED = "retry publishing".
+APPROVABLE = {ClipStatus.PENDING_REVIEW, ClipStatus.APPROVED, ClipStatus.FAILED}
+
+
+def esc(value) -> str:
+    return html.escape("" if value is None else str(value), quote=True)
+
+
+def create_app(cfg: Config, *, uploaders: dict[str, Uploader] | None = None) -> FastAPI:
+    """Build the dashboard app. `uploaders` lets tests (and --fixtures) swap in fake uploads."""
+    db.init_db(cfg.db_path)
+    app = FastAPI(title="ClipBot review")
+
+    def get_or_404(clip_id: str) -> Clip:
+        clip = db.get_clip(cfg.db_path, clip_id)
+        if clip is None:
+            raise HTTPException(404, "clip not found")
+        return clip
+
+    def back(msg: str) -> RedirectResponse:
+        return RedirectResponse(f"/?msg={quote(msg)}", status_code=303)
+
+    def save_edits(clip_id: str, title: str | None, caption: str | None) -> None:
+        fields = {}
+        if title is not None and title.strip():
+            fields["title"] = title.strip()[:TITLE_MAX]
+        if caption is not None:
+            fields["caption"] = caption.strip()[:CAPTION_MAX]
+        db.update_clip(cfg.db_path, clip_id, **fields)
+
+    @app.get("/health")
+    def health():
+        return {"ok": True}
+
+    @app.get("/", response_class=HTMLResponse)
+    def index(msg: str = ""):
+        return render_page(cfg, msg)
+
+    @app.get("/media/{clip_id}")
+    def media(clip_id: str):
+        return FileResponse(_video_path(get_or_404(clip_id)), media_type="video/mp4")
+
+    @app.get("/download/{clip_id}")
+    def download(clip_id: str):
+        clip = get_or_404(clip_id)
+        return FileResponse(_video_path(clip), media_type="video/mp4", filename=f"clipbot_{clip.id}.mp4")
+
+    @app.post("/clips/{clip_id}/save")
+    def save(clip_id: str, title: str = Form(None), caption: str = Form(None)):
+        get_or_404(clip_id)
+        save_edits(clip_id, title, caption)
+        return back("Saved")
+
+    @app.post("/clips/{clip_id}/approve")
+    def approve(clip_id: str, background: BackgroundTasks,
+                title: str = Form(None), caption: str = Form(None)):
+        clip = get_or_404(clip_id)
+        if not safety.has_permission(clip, cfg):
+            log.warning("refused approve of %s: no permission from %s", clip_id, clip.streamer)
+            raise HTTPException(400, f"No permission to post clips from '{clip.streamer}'")
+        if clip.status not in APPROVABLE:
+            raise HTTPException(409, f"Clip is '{clip.status.value}', can't approve it")
+
+        save_edits(clip_id, title, caption)
+        if clip.status != ClipStatus.APPROVED:
+            db.log_feedback(cfg.db_path, clip_id, "approved")
+        db.update_status(cfg.db_path, clip_id, ClipStatus.APPROVED)
+
+        ok, reason = safety.can_post(db.get_clip(cfg.db_path, clip_id), cfg)
+        if not ok:
+            return back(f"Approved, but not posting yet: {reason}")
+        background.add_task(publish, clip_id, cfg, uploaders=uploaders)
+        return back("Approved. Uploading now...")
+
+    @app.post("/clips/{clip_id}/reject")
+    def reject(clip_id: str, note: str = Form(None)):
+        clip = get_or_404(clip_id)
+        if clip.status == ClipStatus.POSTED:
+            raise HTTPException(409, "Clip is already posted")
+        note = (note or "").strip()[:500] or None
+        db.update_status(cfg.db_path, clip_id, ClipStatus.REJECTED)
+        db.log_feedback(cfg.db_path, clip_id, "rejected", note=note)
+        return back("Rejected")
+
+    return app
+
+
+def _video_path(clip: Clip) -> Path:
+    """Only ever serve the clip's own edited file."""
+    if not clip.edited_path or not Path(clip.edited_path).is_file():
+        raise HTTPException(404, "video file not found")
+    return Path(clip.edited_path)
+
+
+# ---------- HTML ----------
+
+def render_page(cfg: Config, msg: str = "") -> str:
+    pending = db.get_by_status(cfg.db_path, ClipStatus.PENDING_REVIEW, order_by="virality_score DESC")
+    waiting = db.get_by_status(cfg.db_path, ClipStatus.APPROVED)
+    recent = sorted(
+        [c for s in (ClipStatus.POSTED, ClipStatus.REJECTED, ClipStatus.FAILED)
+         for c in db.get_by_status(cfg.db_path, s)],
+        key=lambda c: c.posted_at or c.created_at, reverse=True,
+    )[:RECENT_LIMIT]
+
+    parts = [_banners(cfg, msg)]
+    parts.append(f"<h2>Review queue ({len(pending)})</h2>")
+    parts += [_card(c, cfg) for c in pending] or ['<p class="muted">Nothing to review. Nice.</p>']
+    if waiting:
+        parts.append(f"<h2>Approved, waiting to post ({len(waiting)})</h2>")
+        parts += [_waiting_row(c, cfg) for c in waiting]
+    if recent:
+        parts.append("<h2>Recent</h2>")
+        parts += [_recent_row(c) for c in recent]
+    return PAGE.replace("{{BODY}}", "\n".join(parts))
+
+
+def _banners(cfg: Config, msg: str) -> str:
+    out = []
+    if msg:
+        out.append(f'<div class="banner info">{esc(msg)}</div>')
+    if cfg.kill_switch_on():
+        out.append(f'<div class="banner bad">KILL SWITCH ON: nothing will be posted. '
+                   f'Delete <code>{esc(cfg.kill_switch_path)}</code> to resume.</div>')
+    auto = "ON (safe clips post without review)" if cfg.auto_post else "OFF"
+    count = safety.posts_today(cfg)
+    cap_class = "bad" if count >= cfg.daily_post_cap else "ok"
+    out.append(f'<div class="stats"><span class="pill">Auto-post: {auto}</span>'
+               f'<span class="pill {cap_class}">Posted today: {count}/{cfg.daily_post_cap}</span></div>')
+    return "\n".join(out)
+
+
+def _hashtag_text(clip: Clip) -> str:
+    return " ".join("#" + h.lstrip("#") for h in clip.hashtags if h.strip("# "))
+
+
+def _card(clip: Clip, cfg: Config) -> str:
+    cid = esc(clip.id)
+    score = f"{clip.virality_score:.1f}" if clip.virality_score is not None else "?"
+    allowed = safety.has_permission(clip, cfg)
+    warning = "" if allowed else (
+        f'<div class="banner bad">No permission from {esc(clip.streamer)}: this clip can\'t be posted.</div>')
+    title = (clip.title or "")[:TITLE_MAX]
+    return f"""
+<article class="card" id="clip-{cid}">
+  <video controls playsinline preload="metadata" src="/media/{cid}"></video>
+  <div class="meta">
+    <span class="streamer">{esc(clip.streamer)}</span>
+    <span class="score">{score}</span>
+  </div>
+  <p class="reason">{esc(clip.reason)}</p>
+  {warning}
+  <form method="post">
+    <label>Title <span class="counter">{len(title)}/{TITLE_MAX}</span>
+      <input name="title" maxlength="{TITLE_MAX}" value="{esc(title)}" class="title-input">
+    </label>
+    <label>Caption
+      <textarea name="caption" rows="3" maxlength="{CAPTION_MAX}">{esc(clip.caption)}</textarea>
+    </label>
+    <p class="tags" data-tags="{esc(_hashtag_text(clip))}">{esc(_hashtag_text(clip))}</p>
+    <div class="row">
+      <button class="btn approve" formaction="/clips/{cid}/approve" {"" if allowed else "disabled"}>Approve</button>
+      <button class="btn reject" formaction="/clips/{cid}/reject">Reject</button>
+    </div>
+    <input name="note" placeholder="Reject note (optional)" class="note">
+    <div class="row">
+      <button class="btn small" formaction="/clips/{cid}/save">Save edits</button>
+      <button class="btn small copy" type="button">Copy caption</button>
+      <a class="btn small" href="/download/{cid}">Download</a>
+    </div>
+  </form>
+</article>"""
+
+
+def _waiting_row(clip: Clip, cfg: Config) -> str:
+    ok, reason = safety.can_post(clip, cfg)
+    why = "ready, uploading or retry" if ok else reason
+    return f"""
+<div class="mini">
+  <div><b>{esc(clip.title)}</b><br><span class="muted">{esc(clip.streamer)} · {esc(why)}</span></div>
+  <form method="post" action="/clips/{esc(clip.id)}/approve"><button class="btn small">Retry</button></form>
+</div>"""
+
+
+def _recent_row(clip: Clip) -> str:
+    link = ""
+    for name, url in clip.platform_urls.items():
+        if url.startswith("https://"):
+            link += f' <a href="{esc(url)}" target="_blank" rel="noopener">{esc(name)}</a>'
+    return f"""
+<div class="mini">
+  <div><b>{esc(clip.title)}</b><br><span class="muted">{esc(clip.streamer)}</span>{link}</div>
+  <span class="status {esc(clip.status.value)}">{esc(clip.status.value)}</span>
+</div>"""
+
+
+PAGE = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ClipBot review</title>
+<style>
+  :root { --bg:#0e0f13; --card:#181a21; --text:#eceef3; --muted:#8a90a0; --line:#2a2d38;
+          --green:#1fbf5f; --red:#e5484d; --blue:#3b82f6; --amber:#f5a524; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text);
+         font:16px/1.4 -apple-system, system-ui, sans-serif; }
+  main { max-width:560px; margin:0 auto; padding:16px; }
+  h1 { font-size:22px; margin:4px 0 12px; }
+  h2 { font-size:17px; margin:28px 0 10px; color:var(--muted); }
+  .banner { padding:12px 14px; border-radius:12px; margin:10px 0; font-weight:600; }
+  .banner.bad { background:#3a1416; color:#ffb4b6; }
+  .banner.info { background:#14233a; color:#b8d4ff; }
+  .stats { display:flex; gap:8px; flex-wrap:wrap; margin:10px 0; }
+  .pill { background:var(--card); border:1px solid var(--line); border-radius:999px; padding:6px 12px; font-size:14px; }
+  .pill.bad { border-color:var(--red); color:#ffb4b6; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:16px; padding:12px; margin:14px 0; }
+  video { width:100%; max-height:70vh; background:#000; border-radius:12px; display:block; }
+  .meta { display:flex; justify-content:space-between; align-items:center; margin:10px 0 4px; }
+  .streamer { font-weight:700; }
+  .score { background:var(--amber); color:#111; font-weight:800; border-radius:10px; padding:4px 10px; }
+  .reason, .muted { color:var(--muted); font-size:14px; }
+  label { display:block; margin:10px 0; font-size:14px; color:var(--muted); }
+  .counter { float:right; }
+  .counter.full { color:var(--amber); }
+  input, textarea { width:100%; margin-top:4px; padding:12px; font-size:16px; color:var(--text);
+                    background:#0f1117; border:1px solid var(--line); border-radius:10px; }
+  .tags { color:var(--blue); font-size:14px; }
+  .row { display:flex; gap:10px; margin:10px 0; }
+  .btn { flex:1; display:inline-flex; align-items:center; justify-content:center; min-height:56px;
+         border:0; border-radius:12px; font-size:18px; font-weight:700; color:#fff; background:#2a2d38;
+         text-decoration:none; cursor:pointer; }
+  .btn.small { min-height:44px; font-size:15px; font-weight:600; }
+  .btn.approve { background:var(--green); }
+  .btn.reject { background:var(--red); }
+  .btn:disabled { opacity:.35; }
+  .note { margin:0; }
+  .mini { display:flex; justify-content:space-between; align-items:center; gap:10px; padding:10px 12px;
+          background:var(--card); border:1px solid var(--line); border-radius:12px; margin:8px 0; }
+  .mini .btn { flex:0 0 auto; padding:0 16px; }
+  .mini a { color:var(--blue); }
+  .status { font-size:13px; padding:4px 8px; border-radius:8px; background:#2a2d38; white-space:nowrap; }
+  .status.posted { background:#123d24; color:#8ff0b4; }
+  .status.failed, .status.rejected { background:#3a1416; color:#ffb4b6; }
+</style>
+</head>
+<body>
+<main>
+<h1>ClipBot review</h1>
+{{BODY}}
+</main>
+<script>
+  // Live title character counter.
+  document.querySelectorAll('.title-input').forEach(function (input) {
+    var counter = input.closest('label').querySelector('.counter');
+    function update() {
+      counter.textContent = input.value.length + '/' + input.maxLength;
+      counter.classList.toggle('full', input.value.length >= input.maxLength);
+    }
+    input.addEventListener('input', update);
+  });
+
+  // Copy title + caption + hashtags. navigator.clipboard only works on https/localhost,
+  // so fall back to the old execCommand trick when opened over plain http on a phone.
+  function copyText(text) {
+    if (navigator.clipboard && window.isSecureContext) {
+      return navigator.clipboard.writeText(text);
+    }
+    var area = document.createElement('textarea');
+    area.value = text;
+    document.body.appendChild(area);
+    area.select();
+    document.execCommand('copy');
+    area.remove();
+    return Promise.resolve();
+  }
+  document.querySelectorAll('.copy').forEach(function (button) {
+    button.addEventListener('click', function () {
+      var form = button.closest('form');
+      var field = function (name) { return form.querySelector('[name="' + name + '"]').value; };
+      var text = [field('title'), field('caption'), form.querySelector('.tags').dataset.tags]
+        .filter(Boolean).join('\\n\\n');
+      copyText(text).then(function () {
+        button.textContent = 'Copied!';
+        setTimeout(function () { button.textContent = 'Copy caption'; }, 1500);
+      });
+    });
+  });
+</script>
+</body>
+</html>
+"""
