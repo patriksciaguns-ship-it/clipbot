@@ -24,6 +24,7 @@ log = logging.getLogger(__name__)
 
 CLIP_READY_WAIT_SECONDS = 15     # Twitch needs a moment before the clip exists
 CLIP_POLL_TIMEOUT_SECONDS = 60
+CHAT_GAP_RESET_SECONDS = 30      # longer silence = Mac slept / disconnected -> relearn baselines
 
 __all__ = ["run_detector"]
 
@@ -145,8 +146,17 @@ async def _run_live(cfg: Config, stop: asyncio.Event | None) -> None:
 async def _watch_chat(cfg: Config, helix: Helix, channels: list[str]) -> None:
     detectors = {c: SpikeDetector(c, cfg.thresholds) for c in channels}
     running: set[asyncio.Task] = set()
+    last_msg_at: float | None = None
     try:
         async for msg in chat_messages(channels):
+            now = time.time()
+            if last_msg_at is not None and now - last_msg_at > CHAT_GAP_RESET_SECONDS:
+                # The Mac slept or chat dropped: queued messages arrive in one burst that would
+                # look like a spike in every channel. Start every baseline from scratch instead.
+                log.warning("no chat for %.0fs (Mac asleep or connection lost); resetting all "
+                            "baselines, no clips for the next minute", now - last_msg_at)
+                detectors = {c: SpikeDetector(c, cfg.thresholds) for c in channels}
+            last_msg_at = now
             det = detectors.get(msg.channel)
             if det is None:
                 continue
