@@ -37,7 +37,7 @@ def test_queue_sorted_by_score_and_escaped(client, ids):
     assert positions[0] < positions[2] < positions[1]       # 9.1, 8.0, 7.4
     assert "<script>alert" not in page
     assert "&lt;script&gt;alert(&#x27;xss&#x27;)&lt;/script&gt;" in page
-    assert "Posted today: 0/5" in page
+    assert "Posted today (all): 0/5" in page
 
 
 def test_kill_switch_banner(client, cfg):

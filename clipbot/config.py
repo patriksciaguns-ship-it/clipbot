@@ -56,6 +56,11 @@ class YouTubeChannel:
     token_file: str = "youtube_token.json"      # written by `python -m clipbot.publisher.youtube --auth --channel NAME`
     daily_cap: int = 5
     streamers: list[str] = field(default_factory=list)  # Twitch logins routed here; empty = catch-all
+    title: str = ""                             # name shown on the review page tabs, e.g. "Chat Went Crazy"
+
+    @property
+    def label(self) -> str:
+        return self.title or self.name
 
     @property
     def is_catch_all(self) -> bool:

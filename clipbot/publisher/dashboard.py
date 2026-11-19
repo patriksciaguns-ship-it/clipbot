@@ -43,8 +43,10 @@ def create_app(cfg: Config, *, uploaders: dict[str, Uploader] | None = None) -> 
             raise HTTPException(404, "clip not found")
         return clip
 
-    def back(msg: str) -> RedirectResponse:
-        return RedirectResponse(f"/?msg={quote(msg)}", status_code=303)
+    def back(msg: str, view: str = "") -> RedirectResponse:
+        """Go back to the page the button was on: a channel page or the All page."""
+        page = f"/c/{quote(view)}" if view and cfg.channel(view) else "/"
+        return RedirectResponse(f"{page}?msg={quote(msg)}", status_code=303)
 
     def save_edits(clip_id: str, title: str | None, caption: str | None) -> None:
         fields = {}
@@ -62,6 +64,12 @@ def create_app(cfg: Config, *, uploaders: dict[str, Uploader] | None = None) -> 
     def index(msg: str = ""):
         return render_page(cfg, msg)
 
+    @app.get("/c/{channel}", response_class=HTMLResponse)
+    def channel_page(channel: str, msg: str = ""):
+        if cfg.channel(channel) is None:
+            raise HTTPException(404, f"no channel '{channel}' in config.yaml")
+        return render_page(cfg, msg, view=channel)
+
     @app.get("/media/{clip_id}")
     def media(clip_id: str):
         return FileResponse(_video_path(get_or_404(clip_id)), media_type="video/mp4")
@@ -72,14 +80,14 @@ def create_app(cfg: Config, *, uploaders: dict[str, Uploader] | None = None) -> 
         return FileResponse(_video_path(clip), media_type="video/mp4", filename=f"clipbot_{clip.id}.mp4")
 
     @app.post("/clips/{clip_id}/save")
-    def save(clip_id: str, title: str = Form(None), caption: str = Form(None)):
+    def save(clip_id: str, title: str = Form(None), caption: str = Form(None), view: str = Form("")):
         get_or_404(clip_id)
         save_edits(clip_id, title, caption)
-        return back("Saved")
+        return back("Saved", view)
 
     @app.post("/clips/{clip_id}/approve")
     def approve(clip_id: str, background: BackgroundTasks,
-                title: str = Form(None), caption: str = Form(None)):
+                title: str = Form(None), caption: str = Form(None), view: str = Form("")):
         clip = get_or_404(clip_id)
         if not safety.has_permission(clip, cfg):
             log.warning("refused approve of %s: no permission from %s", clip_id, clip.streamer)
@@ -94,19 +102,19 @@ def create_app(cfg: Config, *, uploaders: dict[str, Uploader] | None = None) -> 
 
         ok, reason = safety.can_post(db.get_clip(cfg.db_path, clip_id), cfg)
         if not ok:
-            return back(f"Approved, but not posting yet: {reason}")
+            return back(f"Approved, but not posting yet: {reason}", view)
         background.add_task(publish, clip_id, cfg, uploaders=uploaders)
-        return back("Approved. Uploading now...")
+        return back("Approved. Uploading now...", view)
 
     @app.post("/clips/{clip_id}/reject")
-    def reject(clip_id: str, note: str = Form(None)):
+    def reject(clip_id: str, note: str = Form(None), view: str = Form("")):
         clip = get_or_404(clip_id)
         if clip.status == ClipStatus.POSTED:
             raise HTTPException(409, "Clip is already posted")
         note = (note or "").strip()[:500] or None
         db.update_status(cfg.db_path, clip_id, ClipStatus.REJECTED)
         db.log_feedback(cfg.db_path, clip_id, "rejected", note=note)
-        return back("Rejected")
+        return back("Rejected", view)
 
     return app
 
@@ -120,28 +128,52 @@ def _video_path(clip: Clip) -> Path:
 
 # ---------- HTML ----------
 
-def render_page(cfg: Config, msg: str = "") -> str:
-    pending = db.get_by_status(cfg.db_path, ClipStatus.PENDING_REVIEW, order_by="virality_score DESC")
-    waiting = db.get_by_status(cfg.db_path, ClipStatus.APPROVED)
+def _route(clip: Clip, cfg: Config) -> str | None:
+    """Name of the YouTube channel this clip goes to (None if no channel takes its streamer)."""
+    channel = cfg.channel_for(clip.streamer)
+    return channel.name if channel else None
+
+
+def render_page(cfg: Config, msg: str = "", view: str | None = None) -> str:
+    """The All page (view=None) or one channel's page (view=channel name)."""
+    def mine(clips: list[Clip]) -> list[Clip]:
+        return clips if view is None else [c for c in clips if _route(c, cfg) == view]
+
+    all_pending = db.get_by_status(cfg.db_path, ClipStatus.PENDING_REVIEW, order_by="virality_score DESC")
+    pending = mine(all_pending)
+    waiting = mine(db.get_by_status(cfg.db_path, ClipStatus.APPROVED))
     recent = sorted(
-        [c for s in (ClipStatus.POSTED, ClipStatus.REJECTED, ClipStatus.FAILED)
-         for c in db.get_by_status(cfg.db_path, s)],
+        mine([c for s in (ClipStatus.POSTED, ClipStatus.REJECTED, ClipStatus.FAILED)
+              for c in db.get_by_status(cfg.db_path, s)]),
         key=lambda c: c.posted_at or c.created_at, reverse=True,
     )[:RECENT_LIMIT]
 
-    parts = [_banners(cfg, msg)]
+    parts = [_tabs(cfg, view, all_pending), _banners(cfg, msg, view)]
     parts.append(f"<h2>Review queue ({len(pending)})</h2>")
-    parts += [_card(c, cfg) for c in pending] or ['<p class="muted">Nothing to review. Nice.</p>']
+    parts += [_card(c, cfg, view) for c in pending] or ['<p class="muted">Nothing to review. Nice.</p>']
     if waiting:
         parts.append(f"<h2>Approved, waiting to post ({len(waiting)})</h2>")
-        parts += [_waiting_row(c, cfg) for c in waiting]
+        parts += [_waiting_row(c, cfg, view) for c in waiting]
     if recent:
         parts.append("<h2>Recent</h2>")
         parts += [_recent_row(c) for c in recent]
-    return PAGE.replace("{{BODY}}", "\n".join(parts))
+    heading = "ClipBot review" if view is None else f"ClipBot · {esc(cfg.channel(view).label)}"
+    return PAGE.replace("{{HEADING}}", heading).replace("{{BODY}}", "\n".join(parts))
 
 
-def _banners(cfg: Config, msg: str) -> str:
+def _tabs(cfg: Config, view: str | None, all_pending: list[Clip]) -> str:
+    """Tabs: All + one per YouTube channel, each with how many clips wait for review."""
+    if not cfg.enable_youtube or len(cfg.channels()) < 2:
+        return ""
+    tabs = [f'<a class="tab{" on" if view is None else ""}" href="/">All ({len(all_pending)})</a>']
+    for ch in cfg.channels():
+        n = sum(1 for c in all_pending if _route(c, cfg) == ch.name)
+        on = " on" if view == ch.name else ""
+        tabs.append(f'<a class="tab{on}" href="/c/{esc(ch.name)}">{esc(ch.label)} ({n})</a>')
+    return f'<nav class="tabs">{"".join(tabs)}</nav>'
+
+
+def _banners(cfg: Config, msg: str, view: str | None = None) -> str:
     out = []
     if msg:
         out.append(f'<div class="banner info">{esc(msg)}</div>')
@@ -152,13 +184,19 @@ def _banners(cfg: Config, msg: str) -> str:
     count = safety.posts_today(cfg)
     cap_class = "bad" if count >= cfg.daily_post_cap else "ok"
     pills = [f'<span class="pill">Auto-post: {auto}</span>',
-             f'<span class="pill {cap_class}">Posted today: {count}/{cfg.daily_post_cap}</span>']
+             f'<span class="pill {cap_class}">Posted today (all): {count}/{cfg.daily_post_cap}</span>']
     if cfg.enable_youtube:
         for ch in cfg.channels():
+            if view is not None and ch.name != view:
+                continue
             n = safety.posts_today_on(cfg, ch)
             cls = "bad" if n >= ch.daily_cap or not Path(ch.token_file).exists() else "ok"
             note = "" if Path(ch.token_file).exists() else " (not logged in)"
-            pills.append(f'<span class="pill {cls}">{esc(ch.name)}: {n}/{ch.daily_cap}{note}</span>')
+            pills.append(f'<span class="pill {cls}">{esc(ch.label)}: {n}/{ch.daily_cap}{note}</span>')
+        if view is not None:
+            who = cfg.channel(view)
+            streamers = ", ".join(who.streamers) if who.streamers else "everyone not on another channel"
+            pills.append(f'<span class="pill">Streamers: {esc(streamers)}</span>')
     out.append(f'<div class="stats">{"".join(pills)}</div>')
     return "\n".join(out)
 
@@ -171,11 +209,11 @@ def _channel_label(clip: Clip, cfg: Config) -> str:
     if not cfg.enable_youtube:
         return ""
     channel = cfg.channel_for(clip.streamer)
-    target = esc(channel.name) if channel else "no channel!"
+    target = esc(channel.label) if channel else "no channel!"
     return f' <span class="muted">→ {target}</span>'
 
 
-def _card(clip: Clip, cfg: Config) -> str:
+def _card(clip: Clip, cfg: Config, view: str | None = None) -> str:
     cid = esc(clip.id)
     score = f"{clip.virality_score:.1f}" if clip.virality_score is not None else "?"
     allowed = safety.has_permission(clip, cfg)
@@ -192,6 +230,7 @@ def _card(clip: Clip, cfg: Config) -> str:
   <p class="reason">{esc(clip.reason)}</p>
   {warning}
   <form method="post">
+    <input type="hidden" name="view" value="{esc(view or "")}">
     <label>Title <span class="counter">{len(title)}/{TITLE_MAX}</span>
       <input name="title" maxlength="{TITLE_MAX}" value="{esc(title)}" class="title-input">
     </label>
@@ -213,13 +252,14 @@ def _card(clip: Clip, cfg: Config) -> str:
 </article>"""
 
 
-def _waiting_row(clip: Clip, cfg: Config) -> str:
+def _waiting_row(clip: Clip, cfg: Config, view: str | None = None) -> str:
     ok, reason = safety.can_post(clip, cfg)
     why = "ready, uploading or retry" if ok else reason
     return f"""
 <div class="mini">
   <div><b>{esc(clip.title)}</b><br><span class="muted">{esc(clip.streamer)} · {esc(why)}</span></div>
-  <form method="post" action="/clips/{esc(clip.id)}/approve"><button class="btn small">Retry</button></form>
+  <form method="post" action="/clips/{esc(clip.id)}/approve">
+    <input type="hidden" name="view" value="{esc(view or "")}"><button class="btn small">Retry</button></form>
 </div>"""
 
 
@@ -284,11 +324,15 @@ PAGE = """<!doctype html>
   .status { font-size:13px; padding:4px 8px; border-radius:8px; background:#2a2d38; white-space:nowrap; }
   .status.posted { background:#123d24; color:#8ff0b4; }
   .status.failed, .status.rejected { background:#3a1416; color:#ffb4b6; }
+  .tabs { display:flex; gap:8px; overflow-x:auto; margin:4px 0 12px; }
+  .tab { flex:0 0 auto; padding:10px 14px; border-radius:12px; background:var(--card);
+         border:1px solid var(--line); color:var(--text); text-decoration:none; font-weight:600; }
+  .tab.on { background:var(--blue); border-color:var(--blue); }
 </style>
 </head>
 <body>
 <main>
-<h1>ClipBot review</h1>
+<h1>{{HEADING}}</h1>
 {{BODY}}
 </main>
 <script>

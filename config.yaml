@@ -98,6 +98,7 @@ enable_youtube: true      # uploads to YouTube Shorts only when you tap Approve
 # project's client_secret file. Give busy channels their own project (own client_secret_X.json).
 youtube_channels:
   - name: main                       # your first channel (Google project "clipbot")
+    title: Main channel               # change to your channel's real name if you like
     client_secrets_file: client_secret.json
     token_file: youtube_token.json
     daily_cap: 5
@@ -105,6 +106,7 @@ youtube_channels:
     # stableronaldo, theburntpeanut and anyone added later without a channel
 
   - name: channel2                   # Google project "clipbot-ch2"
+    title: Chat Went Crazy
     client_secrets_file: client_secret_ch2.json
     token_file: youtube_token_ch2.json
     daily_cap: 5
