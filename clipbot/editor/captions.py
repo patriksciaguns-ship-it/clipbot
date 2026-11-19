@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 import wave
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,6 +25,7 @@ HOLD_AFTER_LAST_WORD = 0.4   # keep the last word of a group on screen a bit lon
 CAPTION_Y = 1152
 
 _model = None   # WhisperModel, loaded once per process
+_model_lock = threading.Lock()   # live clips and uploads both transcribe: one at a time
 
 
 @dataclass
@@ -60,15 +62,15 @@ def read_wav(wav_path: str | Path):
 
 def transcribe(wav_path: str | Path) -> tuple[str, list[Word]]:
     """Blocking. Returns (full text, word timings). No speech -> ("", [])."""
-    segments, _info = _get_model().transcribe(
-        read_wav(wav_path), word_timestamps=True, vad_filter=True,
-    )
+    audio = read_wav(wav_path)
     texts, words = [], []
-    for seg in segments:   # generator: the real work happens while iterating
-        texts.append(seg.text.strip())
-        for w in seg.words or []:
-            if w.word.strip():
-                words.append(Word(start=w.start, end=w.end, text=w.word.strip()))
+    with _model_lock:
+        segments, _info = _get_model().transcribe(audio, word_timestamps=True, vad_filter=True)
+        for seg in segments:   # generator: the real work happens while iterating
+            texts.append(seg.text.strip())
+            for w in seg.words or []:
+                if w.word.strip():
+                    words.append(Word(start=w.start, end=w.end, text=w.word.strip()))
     return " ".join(t for t in texts if t), words
 
 

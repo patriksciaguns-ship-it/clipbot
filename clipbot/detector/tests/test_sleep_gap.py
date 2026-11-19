@@ -22,6 +22,9 @@ def chat_script(clock, gap_before_burst):
         for i in range(40):                       # the burst: 40 hype messages from 40 people in 4s
             clock.now += 0.1
             yield ChatMessage("allowed_streamer", f"hype{i}", "KEKW CLIP IT")
+        for i in range(10):                       # chat goes on, so the burst's window gets closed
+            clock.now += 2
+            yield ChatMessage("allowed_streamer", f"viewer{i}", "nice drive")
     return messages
 
 

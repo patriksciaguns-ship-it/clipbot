@@ -10,10 +10,10 @@ import logging
 from pathlib import Path
 from urllib.parse import quote
 
-from fastapi import BackgroundTasks, FastAPI, Form, HTTPException
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 
-from clipbot import db
+from clipbot import db, uploads
 from clipbot.config import Config
 from clipbot.models import Clip, ClipStatus
 from clipbot.publisher import safety
@@ -106,6 +106,28 @@ def create_app(cfg: Config, *, uploaders: dict[str, Uploader] | None = None) -> 
         background.add_task(publish, clip_id, cfg, uploaders=uploaders)
         return back("Approved. Uploading now...", view)
 
+    @app.post("/upload")
+    async def upload(video: UploadFile = File(...), streamer: str = Form(...), view: str = Form("")):
+        """Drop a video: it's saved, then ClipBot finds the best moments in the background."""
+        s = cfg.streamer(streamer)
+        if s is None or s.permission is not True:
+            raise HTTPException(400, f"Pick a streamer from the list (got '{streamer}')")
+        name = Path(video.filename or "video.mp4").name
+        ext = Path(name).suffix.lower()
+        if ext not in uploads.VIDEO_TYPES:
+            raise HTTPException(400, f"Not a video file: {name} (use {', '.join(sorted(uploads.VIDEO_TYPES))})")
+        job_id = uploads.new_job(name, s.twitch_login)
+        dest = Path(cfg.clips_dir) / "uploads" / f"{job_id}{ext}"   # our own name, never the user's
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        size = 0
+        with dest.open("wb") as out:
+            while chunk := await video.read(1 << 20):
+                out.write(chunk)
+                size += len(chunk)
+        log.info("upload %s: saved %s (%.0f MB) for %s", job_id, name, size / 1e6, s.twitch_login)
+        uploads.start(cfg, dest, s.twitch_login, job_id)
+        return back(f"Got {name}. Finding the best moments: clips show up here when they're ready.", view)
+
     @app.post("/clips/{clip_id}/reject")
     def reject(clip_id: str, note: str = Form(None), view: str = Form("")):
         clip = get_or_404(clip_id)
@@ -148,7 +170,7 @@ def render_page(cfg: Config, msg: str = "", view: str | None = None) -> str:
         key=lambda c: c.posted_at or c.created_at, reverse=True,
     )[:RECENT_LIMIT]
 
-    parts = [_tabs(cfg, view, all_pending), _banners(cfg, msg, view)]
+    parts = [_tabs(cfg, view, all_pending), _banners(cfg, msg, view), _upload_box(cfg, view)]
     parts.append(f"<h2>Review queue ({len(pending)})</h2>")
     parts += [_card(c, cfg, view) for c in pending] or ['<p class="muted">Nothing to review. Nice.</p>']
     if waiting:
@@ -199,6 +221,30 @@ def _banners(cfg: Config, msg: str, view: str | None = None) -> str:
             pills.append(f'<span class="pill">Streamers: {esc(streamers)}</span>')
     out.append(f'<div class="stats">{"".join(pills)}</div>')
     return "\n".join(out)
+
+
+def _upload_box(cfg: Config, view: str | None) -> str:
+    """Drop a video -> ClipBot makes clips from it. Plus the progress of recent uploads."""
+    names = [s.twitch_login for s in cfg.streamers if s.permission is True]
+    if view is not None:   # on a channel page, list that channel's streamers first
+        names.sort(key=lambda n: _route(Clip(streamer=n), cfg) != view)
+    options = "".join(f'<option value="{esc(n)}">{esc(n)}</option>' for n in names)
+    rows = "".join(
+        f'<div class="muted">{esc(j["name"])} · {esc(j["streamer"])} · {esc(j["state"])}</div>'
+        for j in reversed(list(uploads.jobs.values())))
+    return f"""
+<details class="card upload"{" open" if any(not j["done"] for j in uploads.jobs.values()) else ""}>
+  <summary>Make clips from a video</summary>
+  <form method="post" action="/upload" enctype="multipart/form-data">
+    <input type="hidden" name="view" value="{esc(view or "")}">
+    <label>Video (a short clip, or a whole stream: ClipBot finds the best moments)
+      <input type="file" name="video" accept="video/*" required></label>
+    <label>Whose stream is it? (sets the facecam crop, the credit and the YouTube channel)
+      <select name="streamer">{options}</select></label>
+    <button class="btn">Upload</button>
+  </form>
+  {rows}
+</details>"""
 
 
 def _hashtag_text(clip: Clip) -> str:
@@ -324,6 +370,10 @@ PAGE = """<!doctype html>
   .status { font-size:13px; padding:4px 8px; border-radius:8px; background:#2a2d38; white-space:nowrap; }
   .status.posted { background:#123d24; color:#8ff0b4; }
   .status.failed, .status.rejected { background:#3a1416; color:#ffb4b6; }
+  .upload summary { font-weight:700; cursor:pointer; }
+  .upload .btn { width:100%; margin:6px 0; }
+  select { width:100%; margin-top:4px; padding:12px; font-size:16px; color:var(--text);
+           background:#0f1117; border:1px solid var(--line); border-radius:10px; }
   .tabs { display:flex; gap:8px; overflow-x:auto; margin:4px 0 12px; }
   .tab { flex:0 0 auto; padding:10px 14px; border-radius:12px; background:var(--card);
          border:1px solid var(--line); color:var(--text); text-decoration:none; font-weight:600; }

@@ -2,9 +2,11 @@
 
 How it works, per channel:
 - Time is cut into fixed buckets of `window_seconds` (10s).
-- For every message we look at the *current* bucket (messages so far) and compare its
+- When a bucket is COMPLETE (the first message of the next bucket arrives) we compare its
   message count with the counts of the previous buckets (`baseline_seconds`, 5 min).
-- z-score = (current_count - baseline_mean) / baseline_std
+  Judging the whole bucket (not the first message that crosses the line) means the z-score
+  measures how big the spike really was, so small bumps and real moments look different.
+- z-score = (bucket_count - baseline_mean) / baseline_std
 - Trigger only if ALL of these hold:
     * enough history (MIN_HISTORY_WINDOWS buckets) so startup never triggers
     * z-score > spike_zscore
@@ -83,12 +85,13 @@ class SpikeDetector:
         self.last_trigger_ts: float | None = None
 
     def add(self, ts: float, user: str, text: str) -> Trigger | None:
-        """Record one chat message. Returns a Trigger if this message completes a spike."""
+        """Record one chat message. Returns a Trigger if the bucket this message closes was a spike."""
         index = int(ts // self.t.window_seconds)
         if self.first_index is None:
             self.first_index = index
+        trig = None
         if self.current is None or index != self.current.index:
-            self._close_current()
+            trig = self.flush(ts)
             self.current = _Bucket(index)
 
         b = self.current
@@ -96,7 +99,16 @@ class SpikeDetector:
         b.users.add(user.lower())
         b.hype += is_hype(text)
         self.recent.append(f"{user}: {text}")
-        return self._check(ts)
+        return trig
+
+    def flush(self, ts: float) -> Trigger | None:
+        """Judge and close the current bucket (also call this when a replay log ends)."""
+        if self.current is None:
+            return None
+        trig = self._check(ts)
+        self._close_current()
+        self.current = None
+        return trig
 
     # ---------- internals ----------
 

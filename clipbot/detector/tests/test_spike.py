@@ -29,7 +29,8 @@ def run(events, thresholds=None):
         trig = det.add(T0 + t, user, text)
         if trig:
             triggers.append(trig)
-    return triggers
+    last = det.flush(T0 + 10_000)
+    return triggers + ([last] if last else [])
 
 
 def test_quiet_baseline_never_triggers():
@@ -87,3 +88,17 @@ def test_is_hype():
 def test_zscore_floor_on_silent_baseline():
     assert zscore(3, [0] * 30) == 3.0   # std floored at 1, no division by zero
     assert zscore(5, []) == 0.0
+
+
+def test_zscore_measures_the_whole_window_not_the_first_crossing():
+    """A big burst must score far above the threshold, not be cut off the moment it crosses it."""
+    trig = run(quiet_chat(300) + hype_burst(300, n=45))[0]
+    assert trig.count == 45
+    assert trig.zscore > 2 * Thresholds().spike_zscore
+
+
+def test_spike_is_reported_when_the_next_window_starts():
+    det = SpikeDetector("chan", Thresholds())
+    for t, user, text in sorted(quiet_chat(300) + hype_burst(300)):
+        assert det.add(T0 + t, user, text) is None   # still inside the spike window
+    assert det.add(T0 + 312, "viewer1", "hi") is not None

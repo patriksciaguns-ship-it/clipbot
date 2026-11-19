@@ -1,0 +1,127 @@
+"""Drop a video on the dashboard -> ClipBot cuts clips from it."""
+import json
+import subprocess
+from datetime import timedelta
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from clipbot import db, uploads
+from clipbot.editor import captions, ffmpeg
+from clipbot.models import Clip, ClipStatus, utcnow
+from clipbot.publisher import create_app
+
+SAMPLE = Path(__file__).resolve().parents[1] / "fixtures" / "sample_stream.mp4"
+try:
+    HAS_FFMPEG = bool(ffmpeg.ffmpeg_bin())
+except Exception:
+    HAS_FFMPEG = False
+needs_ffmpeg = pytest.mark.skipif(not HAS_FFMPEG, reason="ffmpeg not installed")
+
+
+def make_video(path: Path, seconds: int) -> Path:
+    subprocess.run([ffmpeg.ffmpeg_bin(), "-v", "error", "-y",
+                    "-f", "lavfi", "-i", f"testsrc=size=320x180:rate=10:duration={seconds}",
+                    "-f", "lavfi", "-i", f"sine=frequency=440:duration={seconds}",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-shortest", str(path)],
+                   check=True)
+    return path
+
+
+def test_parse_moments_keeps_good_ones_and_skips_junk():
+    reply = json.dumps({"moments": [
+        {"start": 620, "end": 640, "score": 8, "why": "crash"},
+        {"start": 900, "end": 880, "score": 9},              # backwards
+        {"start": "x", "end": 10, "score": 9},               # not a number
+        {"start": 5000, "end": 5020, "score": 9},            # outside this chunk
+    ]})
+    assert uploads.parse_moments(reply, 600, 1200) == [(620.0, 640.0, 8.0, "crash")]
+
+
+def test_pick_pads_drops_low_scores_and_overlaps():
+    got = uploads.pick([(100, 120, 9, "a"), (110, 125, 7, "overlaps a"), (300, 310, 4, "too low"),
+                        (500, 600, 8, "too long")], duration=3600)
+    assert got == [(96, 123, 9, "a"), (496, 496 + uploads.MAX_CLIP, 8, "too long")]
+
+
+def test_transcript_lines_have_absolute_times():
+    words = [captions.Word(0.5, 0.8, "no"), captions.Word(0.9, 1.2, "way"), captions.Word(5.0, 5.3, "bro")]
+    assert uploads.transcript_lines(words, offset=600) == ["[600s] no way", "[605s] bro"]
+
+
+def test_clips_from_one_upload_are_not_deduped(cfg):
+    now = utcnow()
+    a = Clip(streamer="allowed_streamer", twitch_clip_id="upload-j-1", source_url="upload://v.mp4#t=1", created_at=now)
+    b = Clip(streamer="allowed_streamer", twitch_clip_id="upload-j-2", source_url="upload://v.mp4#t=2", created_at=now)
+    live = Clip(streamer="allowed_streamer", created_at=now + timedelta(seconds=5))
+    assert db.insert_clip(cfg.db_path, a) and db.insert_clip(cfg.db_path, b)
+    assert db.insert_clip(cfg.db_path, live)                         # uploads don't block live clips
+    again = Clip(streamer="allowed_streamer", twitch_clip_id="upload-j-1", source_url="upload://v.mp4#t=1")
+    assert not db.insert_clip(cfg.db_path, again)                    # same moment twice is still a dupe
+
+
+@needs_ffmpeg
+async def test_short_video_becomes_one_clip(cfg, tmp_path):
+    video = tmp_path / "up.mp4"
+    video.write_bytes(SAMPLE.read_bytes())
+    job = uploads.new_job("my clip.mp4", "allowed_streamer")
+    ids = await uploads.process_upload(cfg, video, "allowed_streamer", job)
+    assert len(ids) == 1
+    clip = db.get_clip(cfg.db_path, ids[0])
+    assert clip.status == ClipStatus.DOWNLOADED and Path(clip.raw_path).is_file()
+    assert clip.source_url.startswith("upload://my clip.mp4")
+    assert not video.exists()                                        # the upload itself is cleaned up
+    assert uploads.jobs[job]["done"] and uploads.jobs[job]["clips"] == 1
+
+
+@needs_ffmpeg
+async def test_long_video_is_cut_at_the_moments_claude_picks(cfg, tmp_path, monkeypatch):
+    video = make_video(tmp_path / "vod.mp4", 75)
+    monkeypatch.setattr(captions, "transcribe", lambda wav: ("", []))
+    seen = []
+
+    async def fake_claude(cfg_, content):
+        seen.append(content)
+        return json.dumps({"moments": [{"start": 20, "end": 35, "score": 8, "why": "big crash"},
+                                       {"start": 50, "end": 60, "score": 3, "why": "meh"}]})
+
+    monkeypatch.setattr(uploads, "ask_claude", fake_claude)
+    cfg.secrets.anthropic_api_key = "test"
+    ids = await uploads.process_upload(cfg, video, "allowed_streamer", uploads.new_job("vod.mp4", "allowed_streamer"))
+    assert len(ids) == 1                                             # the score-3 moment is skipped
+    assert sum(1 for b in seen[0] if b["type"] == "image") == 13     # 75s -> a frame every 6s
+    clip = db.get_clip(cfg.db_path, ids[0])
+    info = await ffmpeg.probe(clip.raw_path)
+    assert abs(info.duration - (35 + uploads.PAD_AFTER - (20 - uploads.PAD_BEFORE))) < 0.5
+    assert clip.reason == "big crash"
+
+
+async def test_broken_upload_fails_the_job_not_the_bot(cfg, tmp_path):
+    video = tmp_path / "bad.mp4"
+    video.write_bytes(b"nope")
+    job = uploads.new_job("bad.mp4", "allowed_streamer")
+    assert await uploads.process_upload(cfg, video, "allowed_streamer", job) == []
+    assert uploads.jobs[job]["state"].startswith("failed")
+
+
+def test_dashboard_upload_saves_and_starts_a_job(cfg, monkeypatch):
+    started = []
+    monkeypatch.setattr(uploads, "start", lambda cfg_, path, streamer, job: started.append((path, streamer)))
+    client = TestClient(create_app(cfg, uploaders={"youtube": None}))
+    assert "Make clips from a video" in client.get("/").text
+    r = client.post("/upload", data={"streamer": "allowed_streamer"},
+                    files={"video": ("../../evil name.mp4", b"12345", "video/mp4")}, follow_redirects=False)
+    assert r.status_code == 303 and "Finding" in r.headers["location"]
+    path, streamer = started[0]
+    assert streamer == "allowed_streamer" and path.read_bytes() == b"12345"
+    assert path.parent == Path(cfg.clips_dir) / "uploads"            # saved under our own name
+
+
+@pytest.mark.parametrize("streamer, name", [("no_permission", "a.mp4"), ("nobody", "a.mp4"),
+                                            ("allowed_streamer", "notes.txt")])
+def test_dashboard_upload_refuses_bad_input(cfg, monkeypatch, streamer, name):
+    monkeypatch.setattr(uploads, "start", lambda *a: pytest.fail("must not start"))
+    client = TestClient(create_app(cfg, uploaders={"youtube": None}))
+    r = client.post("/upload", data={"streamer": streamer}, files={"video": (name, b"x", "video/mp4")})
+    assert r.status_code == 400

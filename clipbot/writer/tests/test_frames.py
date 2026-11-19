@@ -16,10 +16,13 @@ HAS_FFMPEG = bool(frames._bin("ffmpeg") and frames._bin("ffprobe"))
 
 
 @pytest.mark.skipif(not HAS_FFMPEG, reason="ffmpeg not installed")
-async def test_extracts_four_real_jpeg_frames():
+async def test_extracts_timestamped_real_jpeg_frames():
+    duration = await frames.probe_duration(str(SAMPLE))
     got = await frames.extract_frames(str(SAMPLE))
-    assert len(got) == 4
-    assert all(base64.b64decode(f)[:3] == b"\xff\xd8\xff" for f in got)  # JPEG magic bytes
+    assert len(got) >= int(duration / frames.EVERY_SECONDS) - 1
+    times = [t for t, _ in got]
+    assert times == sorted(times) and times[-1] < duration
+    assert all(base64.b64decode(f)[:3] == b"\xff\xd8\xff" for _, f in got)  # JPEG magic bytes
 
 
 async def test_missing_video_gives_no_frames_instead_of_crashing(tmp_path):
@@ -30,16 +33,17 @@ async def test_missing_video_gives_no_frames_instead_of_crashing(tmp_path):
 def test_user_content_with_and_without_frames():
     clip = Clip(streamer=STREAMER, transcript="no way")
     assert isinstance(build_user_content(clip, []), str)
-    blocks = build_user_content(clip, ["AAAA", "BBBB"])
-    assert [b["type"] for b in blocks] == ["text", "image", "image", "text"]
-    assert blocks[1]["source"]["media_type"] == "image/jpeg"
+    blocks = build_user_content(clip, [(1.0, "AAAA"), (3.0, "BBBB")])
+    assert [b["type"] for b in blocks] == ["text", "text", "image", "text", "image", "text"]
+    assert blocks[1]["text"] == "t=1.0s"
+    assert blocks[2]["source"]["media_type"] == "image/jpeg"
 
 
 async def test_claude_receives_the_frames(cfg, fake, monkeypatch):
     client = fake(reply())
 
     async def two_frames(path):
-        return ["AAAA", "BBBB"]
+        return [(1.0, "AAAA"), (3.0, "BBBB")]
 
     monkeypatch.setattr(writer.frame_grabber, "extract_frames", two_frames)
     clip = Clip(streamer=STREAMER, transcript="huge crash", status=ClipStatus.EDITED)

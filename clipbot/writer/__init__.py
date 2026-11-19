@@ -4,7 +4,8 @@ Flow:
   1. load the clip, check status + streamer permission
   2. ask Claude (or the canned offline replies) for strict JSON
   3. validate it; if invalid, tell Claude the exact errors and ask ONCE more
-  4. decide: spoiler or low score -> REJECTED, else WRITTEN (fields are saved either way)
+  4. if it will be kept, trim the video to the part Claude picked (cut_start..cut_end)
+  5. decide: spoiler or low score -> REJECTED, else WRITTEN (fields are saved either way)
 """
 from __future__ import annotations
 
@@ -16,6 +17,7 @@ import anthropic
 from clipbot import db
 from clipbot.config import Config
 from clipbot.models import Clip, ClipStatus
+from clipbot.writer import cut as cutter
 from clipbot.writer import frames as frame_grabber
 from clipbot.writer.canned import canned_reply
 from clipbot.writer.parse import parse_reply
@@ -60,7 +62,7 @@ async def write_clip(clip_id: str, cfg: Config, *, offline: bool = False) -> Cli
     if streamer is None or streamer.permission is not True:
         return _fail(cfg, clip_id, f"no permission for streamer {clip.streamer}")
 
-    frames: list[str] = []
+    frames: list[tuple[float, str]] = []
     if offline:
         ask = _offline_asker(clip)
     else:
@@ -74,12 +76,15 @@ async def write_clip(clip_id: str, cfg: Config, *, offline: bool = False) -> Cli
     except WriterError as e:
         return _fail(cfg, clip_id, str(e))
 
+    keep = not result["spoiler"] and result["virality_score"] >= cfg.thresholds.min_virality
+    if keep and result["cut"] and clip.edited_path:
+        await cutter.apply_cut(clip.edited_path, *result["cut"])
     return _decide_and_save(cfg, clip, result)
 
 
 # ---------- getting a valid reply ----------
 
-async def _get_valid_result(clip: Clip, ask, frames: list[str] | None = None) -> dict:
+async def _get_valid_result(clip: Clip, ask, frames: list[tuple[float, str]] | None = None) -> dict:
     """`ask(messages) -> reply text`. Tries once, then retries once with the validation errors."""
     messages = [{"role": "user", "content": build_user_content(clip, frames or [])}]
     errors: list[str] = []
@@ -152,8 +157,8 @@ def _decide_and_save(cfg: Config, clip: Clip, result: dict) -> ClipStatus:
         virality_score=score,
         reason=reason,
     )
-    log.info("writer: clip %s score=%.1f (min %.1f) spoiler=%s -> %s | %s | reason: %s",
-             clip.id, score, min_score, result["spoiler"], status.value, result["title"], reason)
+    log.info("writer: clip %s score=%.1f (min %.1f) spoiler=%s cut=%s -> %s | %s | reason: %s",
+             clip.id, score, min_score, result["spoiler"], result["cut"], status.value, result["title"], reason)
     return status
 
 

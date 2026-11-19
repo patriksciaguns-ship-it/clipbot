@@ -1,0 +1,246 @@
+"""Make clips from a video you drop on the dashboard (a VOD, a recording, a clip you saved).
+
+    short video (<= 60s)  -> it IS the clip
+    longer video          -> look at it in 5-minute chunks: transcript (whisper) + a small frame
+                             every 6s go to Claude, which names the best moments (start, end, score).
+                             The best ones (up to 10, no overlaps) are cut out as raw clips.
+
+Every clip then goes through the normal pipeline as DOWNLOADED: editor -> writer (which picks
+the tight cut and the title) -> review queue. Nothing here posts anything.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import logging
+import shutil
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+from clipbot import db
+from clipbot.config import Config
+from clipbot.editor import captions, ffmpeg
+from clipbot.models import Clip, ClipStatus
+from clipbot.writer.parse import extract_json
+
+log = logging.getLogger(__name__)
+
+VIDEO_TYPES = {".mp4", ".mov", ".mkv", ".webm", ".m4v", ".ts", ".flv"}
+SHORT_VIDEO = 60.0          # this long or shorter: the whole video is one clip
+CHUNK_SECONDS = 300         # Claude looks at 5 minutes at a time
+FRAME_EVERY = 6             # 50 small frames per chunk: sparser frames miss a 3-second crash
+FRAME_WIDTH = 320           # 320x180 is ~80 tokens a frame: a 3-hour VOD costs well under $1
+MAX_CLIPS = 10              # per uploaded video
+MIN_SCORE = 5.0             # lower is skipped; the writer judges each clip again in detail
+PAD_BEFORE, PAD_AFTER = 4.0, 3.0   # extra room around the moment; the writer cuts it tight later
+MIN_CLIP, MAX_CLIP = 8.0, 45.0
+MAX_TOKENS = 2000
+
+# Upload jobs, newest last, shown on the dashboard. In memory only: fine for a progress display.
+jobs: dict[str, dict] = {}
+_tasks: set[asyncio.Task] = set()
+
+FINDER_PROMPT = """\
+You find the best moments in a long gaming stream video, to turn into short vertical clips
+(YouTube Shorts / TikTok, 15-40 seconds).
+
+You get one chunk of the video: frames (one every ~6 seconds, labelled with their time) and the
+transcript of what the streamer says, with times. All times are seconds from the start of the
+WHOLE video. The frames usually show gameplay with the streamer's webcam somewhere on screen.
+
+A great moment: something funny, shocking, absurd or impressive happens (a crash, a fail, a
+WASTED screen, chaos, a great line), the streamer reacts loudly, and a stranger gets it instantly.
+Skip: story cutscenes (spoilers, Rockstar takes them down), menus, loading screens, ads, slow
+driving, quiet talking. If nothing in the chunk is good, return an empty list. A low score is fine.
+
+Reply with JSON only, no markdown:
+{"moments": [{"start": number, "end": number, "score": number 1-10, "why": "one line"}]}
+At most 3 moments. start/end bracket the whole moment including the reaction (10-40 seconds).
+"""
+
+
+def new_job(name: str, streamer: str) -> str:
+    job_id = uuid.uuid4().hex[:8]
+    jobs[job_id] = {"name": name, "streamer": streamer, "state": "uploaded", "clips": 0,
+                    "started": time.time(), "done": False}
+    while len(jobs) > 10:                       # keep the last 10 for the dashboard
+        jobs.pop(next(iter(jobs)))
+    return job_id
+
+
+def _set(job_id: str, state: str, **extra) -> None:
+    if job_id in jobs:
+        jobs[job_id].update(state=state, **extra)
+    log.info("upload %s: %s", job_id, state)
+
+
+def start(cfg: Config, video: Path, streamer: str, job_id: str) -> None:
+    """Process an upload in the background (needs a running event loop)."""
+    task = asyncio.create_task(process_upload(cfg, video, streamer, job_id), name=f"upload-{job_id}")
+    _tasks.add(task)
+    task.add_done_callback(_tasks.discard)
+
+
+async def process_upload(cfg: Config, video: Path, streamer: str, job_id: str) -> list[str]:
+    """Turn an uploaded video into DOWNLOADED clips. Returns the new clip ids. Never raises."""
+    name = jobs.get(job_id, {}).get("name", video.name)
+    try:
+        info = await ffmpeg.probe(video)
+        if info.duration <= SHORT_VIDEO:
+            moments = [(0.0, info.duration, None, "uploaded clip")]
+        else:
+            moments = await find_moments(cfg, video, info.duration, job_id)
+        moments = pick(moments, info.duration)
+        _set(job_id, f"cutting {len(moments)} clips" if moments else "no good moments found")
+        ids = []
+        for start, end, score, why in moments:
+            cid = await _save_clip(cfg, video, streamer, job_id, name, start, end, score, why)
+            if cid:
+                ids.append(cid)
+        _set(job_id, f"done: {len(ids)} clips sent to editing" if ids else "done: no good moments found",
+             clips=len(ids), done=True)
+        return ids
+    except Exception as e:
+        log.exception("upload %s (%s) failed", job_id, name)
+        _set(job_id, f"failed: {e}", done=True)
+        return []
+    finally:
+        video.unlink(missing_ok=True)           # the clips are cut out; the big upload isn't needed
+
+
+# ---------- finding moments ----------
+
+async def find_moments(cfg: Config, video: Path, duration: float, job_id: str) -> list[tuple]:
+    if not cfg.secrets.anthropic_api_key:
+        raise RuntimeError("ANTHROPIC_API_KEY is not set, can't look for moments in a long video")
+    found = []
+    starts = list(range(0, int(duration), CHUNK_SECONDS))
+    for n, chunk_start in enumerate(starts, 1):
+        _set(job_id, f"watching part {n}/{len(starts)}")
+        chunk_len = min(CHUNK_SECONDS, duration - chunk_start)
+        try:
+            content = await _chunk_content(video, chunk_start, chunk_len)
+            reply = await ask_claude(cfg, content)
+            got = parse_moments(reply, chunk_start, chunk_start + chunk_len)
+            log.info("upload %s: part %d/%d -> %d moments %s", job_id, n, len(starts), len(got),
+                     [(round(s), round(e), sc) for s, e, sc, _ in got])
+            found += got
+        except Exception as e:                  # one bad chunk shouldn't lose the whole video
+            log.warning("upload %s: part %d/%d skipped: %s", job_id, n, len(starts), e)
+    return found
+
+
+async def _chunk_content(video: Path, start: float, length: float) -> list[dict]:
+    with tempfile.TemporaryDirectory(prefix="clipbot_upload_") as work:
+        work_dir = Path(work)
+        lines = []
+        wav = work_dir / "a.wav"
+        try:
+            await ffmpeg.run(ffmpeg.build_extract_audio_command(video, wav, start, length))
+            _, words = await asyncio.to_thread(captions.transcribe, wav)
+            lines = transcript_lines(words, offset=start)
+        except Exception as e:
+            log.warning("upload: no transcript for %.0f-%.0fs: %s", start, start + length, e)
+        await ffmpeg.run([ffmpeg.ffmpeg_bin(), "-v", "error", "-y", "-ss", f"{start:.2f}", "-t", f"{length:.2f}",
+                          "-i", str(video), "-vf", f"fps=1/{FRAME_EVERY},scale={FRAME_WIDTH}:-2", "-q:v", "6",
+                          str(work_dir / "f%03d.jpg")])
+        frames = sorted(work_dir.glob("f*.jpg"))
+        blocks: list[dict] = [{"type": "text", "text": f"Video chunk {start:.0f}s to {start + length:.0f}s."}]
+        for i, f in enumerate(frames):
+            blocks.append({"type": "text", "text": f"t={start + i * FRAME_EVERY:.0f}s"})
+            blocks.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+                                                       "data": base64.b64encode(f.read_bytes()).decode()}})
+    transcript = "\n".join(lines) or "(no speech)"
+    blocks.append({"type": "text", "text": f"Transcript:\n{transcript}\n\nFind the best moments. JSON only."})
+    return blocks
+
+
+def transcript_lines(words: list[captions.Word], offset: float, max_words: int = 14, gap: float = 1.5) -> list[str]:
+    """Words -> '[123s] text' lines, a new line after a pause or every max_words words."""
+    lines, cur, cur_start, last_end = [], [], 0.0, None
+    for w in words:
+        if cur and (len(cur) >= max_words or w.start - last_end > gap):
+            lines.append(f"[{offset + cur_start:.0f}s] {' '.join(cur)}")
+            cur = []
+        if not cur:
+            cur_start = w.start
+        cur.append(w.text)
+        last_end = w.end
+    if cur:
+        lines.append(f"[{offset + cur_start:.0f}s] {' '.join(cur)}")
+    return lines
+
+
+async def ask_claude(cfg: Config, content: list[dict]) -> str:
+    from clipbot.writer import _get_client   # shares the writer's one reusable API client
+    response = await _get_client(cfg.secrets.anthropic_api_key).messages.create(
+        model=cfg.writer_model, max_tokens=MAX_TOKENS, system=FINDER_PROMPT,
+        messages=[{"role": "user", "content": content}], output_config={"effort": "low"},
+    )
+    return "".join(b.text for b in response.content if getattr(b, "type", None) == "text")
+
+
+def parse_moments(reply: str, lo: float, hi: float) -> list[tuple]:
+    """Claude's reply -> [(start, end, score, why)], skipping anything malformed (logged)."""
+    out = []
+    for m in extract_json(reply).get("moments") or []:
+        try:
+            start, end, score = float(m["start"]), float(m["end"]), float(m["score"])
+        except (KeyError, TypeError, ValueError):
+            log.warning("upload: skipping malformed moment %r", m)
+            continue
+        if not (lo - 5 <= start < end <= hi + 30):
+            log.warning("upload: skipping moment outside the chunk %r", m)
+            continue
+        out.append((start, end, score, str(m.get("why", ""))[:300]))
+    return out
+
+
+def pick(moments: list[tuple], duration: float) -> list[tuple]:
+    """Best first, padded, clamped to MIN_CLIP..MAX_CLIP, no overlaps, at most MAX_CLIPS."""
+    chosen = []
+    for start, end, score, why in sorted(moments, key=lambda m: -(m[2] or 10)):
+        if score is not None and score < MIN_SCORE:
+            continue
+        if score is not None:                       # a found moment (not a whole short upload)
+            start, end = max(0.0, start - PAD_BEFORE), min(duration, end + PAD_AFTER)
+        end = min(end, start + MAX_CLIP)
+        if end - start < MIN_CLIP:
+            continue
+        if any(start < e and s < end for s, e, *_ in chosen):
+            continue
+        chosen.append((start, end, score, why))
+        if len(chosen) >= MAX_CLIPS:
+            break
+    return sorted(chosen)
+
+
+# ---------- saving ----------
+
+async def _save_clip(cfg: Config, video: Path, streamer: str, job_id: str, name: str,
+                     start: float, end: float, score: float | None, why: str) -> str | None:
+    clip = Clip(streamer=streamer, twitch_clip_id=f"upload-{job_id}-{int(start)}",
+                source_url=f"upload://{name}#t={int(start)}", spike_score=score or 0.0, reason=why)
+    if not db.insert_clip(cfg.db_path, clip):
+        return None
+    dest = (cfg.raw_dir / f"{clip.id}.mp4").resolve()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if score is None and video.suffix.lower() == ".mp4":
+            await asyncio.to_thread(shutil.copyfile, video, dest)     # short upload: use as is
+        else:
+            await ffmpeg.run([ffmpeg.ffmpeg_bin(), "-v", "error", "-y", "-ss", f"{start:.2f}", "-i", str(video),
+                              "-t", f"{end - start:.2f}", "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+                              "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k", str(dest)])
+    except Exception as e:
+        log.error("upload %s: could not cut %.0f-%.0fs: %s", job_id, start, end, e)
+        db.update_status(cfg.db_path, clip.id, ClipStatus.FAILED, reason=f"upload cut failed: {e}")
+        return None
+    db.update_status(cfg.db_path, clip.id, ClipStatus.DOWNLOADED, raw_path=str(dest))
+    return clip.id
+
+
+def is_upload(clip: Clip) -> bool:
+    return (clip.source_url or "").startswith("upload://")

@@ -143,6 +143,19 @@ ClipBot also switches a channel to recording automatically the first time Twitch
 The writer sends Claude the transcript, the chat around the moment, and 4 still frames from the
 finished vertical video, so visual moments (crashes, chases, weird physics) score properly.
 
+## Making clips from your own video
+
+On the dashboard, open **Make clips from a video**, pick the file and whose stream it is
+(that sets the facecam crop, the credit and the YouTube channel), and press **Upload**.
+
+- 60 seconds or shorter: the video is one clip.
+- Longer (a VOD, a recording): ClipBot looks at it 5 minutes at a time (transcript + a frame
+  every 6s), Claude names the best moments, and up to 10 are cut out.
+
+They go through the normal editor and writer and show up in the review queue. Nothing is posted
+without your approval. The uploaded file is deleted once the clips are cut. Reload the page to
+see progress. A 3-hour VOD takes a while (whisper + about 36 Claude calls, well under $1).
+
 ## Disk space
 
 Once an hour ClipBot deletes videos it no longer needs: raw downloads once a clip is edited (after

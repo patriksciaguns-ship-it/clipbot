@@ -102,7 +102,8 @@ def _from_row(row: sqlite3.Row) -> Clip:
 
 def is_duplicate(db_path: str | Path, clip: Clip) -> bool:
     """Duplicate = same twitch_clip_id already stored, OR another clip from the same
-    streamer created within DEDUPE_WINDOW_SECONDS of this one."""
+    streamer created within DEDUPE_WINDOW_SECONDS of this one. Clips cut from an uploaded video
+    (source_url upload://...) only dedupe by id: one upload gives many clips at the same moment."""
     lo = (clip.created_at - timedelta(seconds=DEDUPE_WINDOW_SECONDS)).isoformat()
     hi = (clip.created_at + timedelta(seconds=DEDUPE_WINDOW_SECONDS)).isoformat()
     with connect(db_path) as conn:
@@ -113,8 +114,11 @@ def is_duplicate(db_path: str | Path, clip: Clip) -> bool:
             ).fetchone()
             if row:
                 return True
+        if (clip.source_url or "").startswith("upload://"):
+            return False
         row = conn.execute(
-            "SELECT 1 FROM clips WHERE streamer = ? AND id != ? AND created_at BETWEEN ? AND ?",
+            "SELECT 1 FROM clips WHERE streamer = ? AND id != ? AND created_at BETWEEN ? AND ? "
+            "AND COALESCE(source_url, '') NOT LIKE 'upload://%'",
             (clip.streamer, clip.id, lo, hi),
         ).fetchone()
         return row is not None

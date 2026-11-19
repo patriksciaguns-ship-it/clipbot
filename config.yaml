@@ -79,7 +79,7 @@ streamers:
     facecam: {x: 1560, y: 186, w: 326, h: 210}    # top-right
 
 thresholds:
-  spike_zscore: 3.0
+  spike_zscore: 4.5        # measured on full 10s windows (2026-11-19: real bursts score 4.5-5.5+, noise 3-4)
   cooldown_seconds: 120
   min_virality: 6
   window_seconds: 10

@@ -97,10 +97,18 @@ async def _run_replay(cfg: Config, log_path: Path, video: Path | None, stop: asy
             det = detectors.setdefault(channel, SpikeDetector(channel, cfg.thresholds))
             trig = det.add(ts, user, text)
             if trig:
-                log.info("spike in %s at %.0f: z=%.1f msgs=%d chatters=%d hype=%.0f%%", channel, ts,
-                         trig.zscore, trig.count, trig.unique_chatters, trig.hype_ratio * 100)
-                await _save_replay_clip(cfg, trig, video)
+                await _replay_trigger(cfg, trig, video)
+    for det in detectors.values():  # the log ended: judge each channel's last window too
+        trig = det.flush(det.current.index * cfg.thresholds.window_seconds if det.current else 0)
+        if trig:
+            await _replay_trigger(cfg, trig, video)
     log.info("replay finished")
+
+
+async def _replay_trigger(cfg: Config, trig: Trigger, video: Path | None) -> None:
+    log.info("spike in %s at %.0f: z=%.1f msgs=%d chatters=%d hype=%.0f%%", trig.channel, trig.ts,
+             trig.zscore, trig.count, trig.unique_chatters, trig.hype_ratio * 100)
+    await _save_replay_clip(cfg, trig, video)
 
 
 async def _save_replay_clip(cfg: Config, trig: Trigger, video: Path | None) -> None:

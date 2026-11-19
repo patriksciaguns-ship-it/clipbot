@@ -63,6 +63,13 @@ def validate(data: dict, streamer: str) -> list[str]:
     if not isinstance(data.get("spoiler"), bool):
         errors.append("spoiler must be true or false")
 
+    if "cut_start" in data or "cut_end" in data:
+        cs, ce = data.get("cut_start"), data.get("cut_end")
+        if not all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in (cs, ce)):
+            errors.append("cut_start and cut_end must both be numbers (seconds)")
+        elif not 0 <= cs < ce:
+            errors.append(f"cut_start must be >= 0 and before cut_end, got {cs} and {ce}")
+
     return errors
 
 
@@ -82,5 +89,6 @@ def parse_reply(text: str, streamer: str) -> tuple[dict | None, list[str]]:
         "virality_score": float(data["virality_score"]),
         "reason": " ".join(data["reason"].split()),  # force one line
         "spoiler": data["spoiler"],
+        "cut": (float(data["cut_start"]), float(data["cut_end"])) if "cut_start" in data else None,
     }
     return clean, []
