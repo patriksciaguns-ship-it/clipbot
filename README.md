@@ -140,8 +140,10 @@ ClipBot also switches a channel to recording automatically the first time Twitch
 
 ## How clips are judged
 
-The writer sends Claude the transcript, the chat around the moment, and 4 still frames from the
-finished vertical video, so visual moments (crashes, chases, weird physics) score properly.
+The writer sends Claude the transcript, the chat around the moment, and a timestamped frame every
+2 seconds of the finished vertical video. Claude scores it, names the second the payoff happens,
+and picks the part to keep (usually 12-20s starting just before the payoff); the video is trimmed
+to that before it reaches the review queue.
 
 ## Making clips from your own video
 
