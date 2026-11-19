@@ -139,3 +139,8 @@ def test_edit_command():
 def test_binary_env_override(monkeypatch):
     monkeypatch.setenv("FFMPEG_BIN", "/custom/ffmpeg")
     assert ffmpeg._find("ffmpeg", "FFMPEG_BIN") == "/custom/ffmpeg"
+
+
+def test_clamp_crop_scales_1080p_config_to_720p_source():
+    # Same webcam, same spot on screen: a 1080p rect becomes 2/3 the size on a 720p clip.
+    assert ffmpeg.clamp_crop(Crop(1440, 780, 480, 300), 1280, 720) == Crop(960, 520, 320, 200)

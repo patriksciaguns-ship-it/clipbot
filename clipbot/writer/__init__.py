@@ -16,9 +16,10 @@ import anthropic
 from clipbot import db
 from clipbot.config import Config
 from clipbot.models import Clip, ClipStatus
+from clipbot.writer import frames as frame_grabber
 from clipbot.writer.canned import canned_reply
 from clipbot.writer.parse import parse_reply
-from clipbot.writer.prompt import SYSTEM_PROMPT, build_retry_message, build_user_message
+from clipbot.writer.prompt import SYSTEM_PROMPT, build_retry_message, build_user_content
 
 __all__ = ["write_clip"]
 
@@ -31,6 +32,14 @@ RETRY_BACKOFF_SECONDS = 3.0    # wait before retrying a failed API call (tests s
 
 # Tests replace this with a function that returns a fake client.
 _client_factory = anthropic.AsyncAnthropic
+_clients: dict = {}   # one reusable client per (factory, key): creating one per clip leaks connections
+
+
+def _get_client(api_key: str):
+    key = (_client_factory, api_key)  # holding the factory itself (not its id) keeps keys unique
+    if key not in _clients:
+        _clients[key] = _client_factory(api_key=api_key)
+    return _clients[key]
 
 
 class WriterError(Exception):
@@ -51,16 +60,17 @@ async def write_clip(clip_id: str, cfg: Config, *, offline: bool = False) -> Cli
     if streamer is None or streamer.permission is not True:
         return _fail(cfg, clip_id, f"no permission for streamer {clip.streamer}")
 
+    frames: list[str] = []
     if offline:
         ask = _offline_asker(clip)
     else:
         if not cfg.secrets.anthropic_api_key:
             return _fail(cfg, clip_id, "ANTHROPIC_API_KEY is not set (add it to .env, or run with offline=True)")
-        client = _client_factory(api_key=cfg.secrets.anthropic_api_key)
-        ask = _claude_asker(client, cfg.writer_model)
+        ask = _claude_asker(_get_client(cfg.secrets.anthropic_api_key), cfg.writer_model)
+        frames = await frame_grabber.extract_frames(clip.edited_path)
 
     try:
-        result = await _get_valid_result(clip, ask)
+        result = await _get_valid_result(clip, ask, frames)
     except WriterError as e:
         return _fail(cfg, clip_id, str(e))
 
@@ -69,9 +79,9 @@ async def write_clip(clip_id: str, cfg: Config, *, offline: bool = False) -> Cli
 
 # ---------- getting a valid reply ----------
 
-async def _get_valid_result(clip: Clip, ask) -> dict:
+async def _get_valid_result(clip: Clip, ask, frames: list[str] | None = None) -> dict:
     """`ask(messages) -> reply text`. Tries once, then retries once with the validation errors."""
-    messages = [{"role": "user", "content": build_user_message(clip)}]
+    messages = [{"role": "user", "content": build_user_content(clip, frames or [])}]
     errors: list[str] = []
     for attempt in (1, 2):
         reply = await ask(messages)

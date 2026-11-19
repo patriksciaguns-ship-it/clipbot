@@ -141,9 +141,21 @@ async def detect_leading_silence(path: str | Path) -> float:
 
 # ---------- building the edit ----------
 
+CROP_REF_W, CROP_REF_H = 1920, 1080   # facecam crops in config.yaml are measured on a 1080p frame
+
+
+def scale_crop(crop: Crop, src_w: int, src_h: int) -> Crop:
+    """Config crops are in 1920x1080 pixels; rescale them for 720p (or any other size) sources."""
+    if (src_w, src_h) == (CROP_REF_W, CROP_REF_H):
+        return crop
+    sx, sy = src_w / CROP_REF_W, src_h / CROP_REF_H
+    return Crop(round(crop.x * sx), round(crop.y * sy), round(crop.w * sx), round(crop.h * sy))
+
+
 def clamp_crop(crop: Crop, src_w: int, src_h: int) -> Crop:
-    """Keep the crop rect inside the source frame (a bad config must not crash ffmpeg).
-    Width/height are kept even and at least 2px."""
+    """Scale the crop to the source size, then keep it inside the frame (a bad config must not
+    crash ffmpeg). Width/height are kept even and at least 2px."""
+    crop = scale_crop(crop, src_w, src_h)
     x = max(0, min(crop.x, src_w - 2))
     y = max(0, min(crop.y, src_h - 2))
     w = max(2, min(crop.w, src_w - x))

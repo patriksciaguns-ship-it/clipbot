@@ -11,6 +11,7 @@ streamers:
     facecam: {x: 0, y: 432, w: 392, h: 220}       # measured 2026-11-18, bottom-left
   - twitch_login: xqc
     permission: true
+    record: true                                   # Twitch won't clip this channel for us -> record it ourselves
     min_viewers: 1000
     facecam: {x: 0, y: 540, w: 368, h: 292}       # measured 2026-11-18, bottom-left
   - twitch_login: jasontheween
@@ -22,6 +23,7 @@ streamers:
     min_viewers: 1000                              # offline when set up: no facecam measured yet
   - twitch_login: hasanabi
     permission: true
+    record: true                                   # Twitch won't clip this channel for us -> record it ourselves
     min_viewers: 1000
     facecam: {x: 1180, y: 660, w: 740, h: 370}    # measured 2026-11-18, bottom-right
   # --- added 2026-11-18 (GTA 6 launch) ---
@@ -35,9 +37,10 @@ streamers:
   - twitch_login: ohnepixel
     permission: true
     min_viewers: 1000
-    facecam: {x: 120, y: 700, w: 380, h: 380}     # bottom-left (cutout cam, approximate)
+    facecam: {x: 180, y: 680, w: 480, h: 350}     # bottom-left cutout cam, re-measured 2026-11-19
   - twitch_login: caseoh_
     permission: true
+    record: true                                   # Twitch won't clip this channel for us -> record it ourselves
     min_viewers: 1000
     facecam: {x: 0, y: 136, w: 404, h: 298}       # left
   - twitch_login: jynxzi
@@ -50,10 +53,12 @@ streamers:
     facecam: {x: 40, y: 500, w: 380, h: 280}      # left (cutout cam, approximate)
   - twitch_login: ishowspeed
     permission: true
+    record: true                                   # Twitch won't clip this channel for us -> record it ourselves
     min_viewers: 1000
     facecam: {x: 0, y: 460, w: 386, h: 240}       # left
   - twitch_login: lirik
     permission: true
+    record: true                                   # Twitch won't clip this channel for us -> record it ourselves
     min_viewers: 1000                              # no cam on stream -> blurred layout
   - twitch_login: lacy
     permission: true
@@ -61,6 +66,7 @@ streamers:
     facecam: {x: 0, y: 0, w: 494, h: 276}         # top-left
   - twitch_login: quin69
     permission: true
+    record: true                                   # Twitch won't clip this channel for us -> record it ourselves
     min_viewers: 1000
     facecam: {x: 0, y: 0, w: 384, h: 286}         # top-left
   - twitch_login: vanosscrew

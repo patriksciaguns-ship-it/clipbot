@@ -23,6 +23,7 @@ class StreamerConfig:
     permission: bool = False          # never clip/post a streamer without explicit permission
     facecam: Crop | None = None       # crop rect in the SOURCE video (pixels); None = blurred-bg layout
     min_viewers: int = 0
+    record: bool = False              # record the stream ourselves (for channels that block Twitch clipping)
 
 
 @dataclass

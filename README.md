@@ -130,6 +130,25 @@ Demo the dashboard with fake clips: `./venv/bin/python -m clipbot.publisher --fi
 
 Rejected/blocked clips stay in the DB; nothing is deleted. Logs go to `logs/clipbot.log`.
 
+## Channels that block clipping (`record: true`)
+
+Some channels only let subscribers/VIPs make clips, so Twitch answers "User not authorized to create
+clips". For those, ClipBot records the stream itself: it keeps the last 60 seconds on disk
+(`clips/rec/<channel>/`, ~25 MB, overwritten in a loop, 720p ≈ 3 Mbps download per live channel) and
+cuts the clip from that when chat spikes. Set `record: true` on a streamer to do this from launch;
+ClipBot also switches a channel to recording automatically the first time Twitch refuses a clip.
+
+## How clips are judged
+
+The writer sends Claude the transcript, the chat around the moment, and 4 still frames from the
+finished vertical video, so visual moments (crashes, chases, weird physics) score properly.
+
+## Disk space
+
+Once an hour ClipBot deletes videos it no longer needs: raw downloads once a clip is edited (after
+1 day), rejected/failed videos after 3 days, posted videos after 14 days. Clips waiting for review are
+never deleted. Logs rotate at 5 MB (5 old files kept).
+
 ## Tuning from real data
 
 Every approve/reject you click is stored in the `feedback` table. Log views on posted clips with

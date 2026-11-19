@@ -9,13 +9,14 @@ import argparse
 import asyncio
 import dataclasses
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 import shutil
 import socket
 import subprocess
 from pathlib import Path
 
-from clipbot import db
+from clipbot import db, janitor
 from clipbot.config import Config, Crop, StreamerConfig, load_config
 from clipbot.detector import run_detector
 from clipbot.editor import edit_clip
@@ -30,6 +31,7 @@ DRY_RUN_DIR = ROOT / "dryrun"
 REPLAY_LOG = ROOT / "fixtures" / "chat_replay.log"
 SAMPLE_VIDEO = ROOT / "fixtures" / "sample_stream.mp4"
 POLL_SECONDS = 2
+CLEAN_EVERY_SECONDS = 3600      # janitor: delete videos ClipBot no longer needs, hourly
 
 
 # ---------- pipeline worker: moves clips along by status ----------
@@ -50,11 +52,19 @@ async def process_once(cfg: Config, *, offline_writer: bool = False) -> int:
 
 
 async def pipeline_worker(cfg: Config, stop: asyncio.Event) -> None:
+    last_clean = 0.0
+    loop = asyncio.get_running_loop()
     while not stop.is_set():
         try:
             await process_once(cfg)
         except Exception:
             log.exception("pipeline worker error (continuing)")
+        if loop.time() - last_clean > CLEAN_EVERY_SECONDS:
+            last_clean = loop.time()
+            try:
+                janitor.clean(cfg)
+            except Exception:
+                log.exception("janitor error (continuing)")
         try:
             await asyncio.wait_for(stop.wait(), timeout=POLL_SECONDS)
         except asyncio.TimeoutError:
@@ -191,7 +201,9 @@ def main() -> None:
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
-        handlers=[logging.StreamHandler(), logging.FileHandler("logs/clipbot.log")],
+        handlers=[logging.StreamHandler(),
+                  # 5 MB per file, 5 old files kept, then the oldest is deleted
+                  RotatingFileHandler("logs/clipbot.log", maxBytes=5_000_000, backupCount=5)],
     )
     cfg = load_config(args.config)
 
@@ -206,6 +218,8 @@ def main() -> None:
         asyncio.run(run_live(cfg, args.host, args.port))
     except KeyboardInterrupt:
         log.info("stopped")
+    finally:
+        lock.close()  # releases the single-instance lock
 
 
 if __name__ == "__main__":

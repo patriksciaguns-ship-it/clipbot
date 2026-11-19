@@ -17,6 +17,7 @@ from clipbot.config import Config
 from clipbot.models import Clip, ClipStatus
 from clipbot.detector.downloader import download_clip
 from clipbot.detector.irc import chat_messages
+from clipbot.detector.recorder import StreamRecorder
 from clipbot.detector.spike import SpikeDetector, Trigger
 from clipbot.detector.twitch_api import Helix
 
@@ -119,12 +120,35 @@ async def _save_replay_clip(cfg: Config, trig: Trigger, video: Path | None) -> N
 
 # ---------------------------------------------------------------- live mode
 
+# Channels we record ourselves (see recorder.py). channel -> (recorder, its running task).
+_recorders: dict[str, tuple[StreamRecorder, asyncio.Task]] = {}
+
+
+def start_recorder(cfg: Config, channel: str) -> StreamRecorder:
+    """Start recording a channel's stream (no-op if already recording). Needs a running event loop."""
+    if channel not in _recorders:
+        rec = StreamRecorder(channel, Path(cfg.clips_dir) / "rec")
+        _recorders[channel] = (rec, asyncio.create_task(rec.run(), name=f"recorder-{channel}"))
+    return _recorders[channel][0]
+
+
+async def stop_recorders() -> None:
+    tasks = [task for _, task in _recorders.values()]
+    _recorders.clear()
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
 async def _run_live(cfg: Config, stop: asyncio.Event | None) -> None:
     channels = _allowed_channels(cfg)
     if not channels:
         log.warning("no streamers with permission: true in config, detector has nothing to do")
         return
     helix = Helix(cfg.secrets, env_file=".env" if Path(".env").exists() else None)
+    for s in cfg.streamers:
+        if s.permission is True and s.record:
+            start_recorder(cfg, s.twitch_login)
     watcher = asyncio.create_task(_watch_chat(cfg, helix, channels))
     resumer = asyncio.create_task(resume_unfinished(cfg, helix))
     try:
@@ -139,6 +163,7 @@ async def _run_live(cfg: Config, stop: asyncio.Event | None) -> None:
                 await task
             except asyncio.CancelledError:
                 pass  # expected: we just cancelled it ourselves
+        await stop_recorders()
         await helix.aclose()
         log.info("detector stopped")
 
@@ -198,6 +223,11 @@ async def handle_trigger(cfg: Config, helix: Helix, trig: Trigger) -> None:
     if not db.insert_clip(cfg.db_path, clip):
         return
 
+    entry = _recorders.get(trig.channel)
+    if entry and entry[0].is_recording():
+        await _cut_from_recording(cfg, entry[0], clip.id)
+        return
+
     try:
         twitch_id = await helix.create_clip(user_id)
         db.update_clip(cfg.db_path, clip.id, twitch_clip_id=twitch_id)
@@ -205,8 +235,24 @@ async def handle_trigger(cfg: Config, helix: Helix, trig: Trigger) -> None:
     except Exception as e:
         log.exception("clipping %s failed", trig.channel)
         _fail(cfg, clip.id, f"{type(e).__name__}: {e}")
+        if "not authorized to create clips" in str(e):
+            log.warning("Twitch blocks clipping on %s for our account: recording the stream ourselves "
+                        "from now on (add `record: true` for %s in config.yaml to start at launch)",
+                        trig.channel, trig.channel)
+            start_recorder(cfg, trig.channel)
         return
     await _download_twitch_clip(cfg, helix, clip.id, twitch_id)
+
+
+async def _cut_from_recording(cfg: Config, rec: StreamRecorder, clip_id: str) -> None:
+    """Cut the clip from our own rolling recording instead of asking Twitch. Never raises."""
+    try:
+        dest = await rec.cut(cfg.raw_dir / f"{clip_id}.mp4")
+        db.update_status(cfg.db_path, clip_id, ClipStatus.DOWNLOADED, raw_path=str(dest),
+                         source_url=f"https://www.twitch.tv/{rec.channel}")
+    except Exception as e:
+        log.exception("cutting clip %s from %s recording failed", clip_id, rec.channel)
+        _fail(cfg, clip_id, f"{type(e).__name__}: {e}")
 
 
 async def _download_twitch_clip(cfg: Config, helix: Helix, clip_id: str, twitch_id: str) -> None:
