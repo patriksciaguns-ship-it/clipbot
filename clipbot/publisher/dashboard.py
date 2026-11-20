@@ -45,7 +45,7 @@ def create_app(cfg: Config, *, uploaders: dict[str, Uploader] | None = None) -> 
 
     def back(msg: str, view: str = "") -> RedirectResponse:
         """Go back to the page the button was on: a channel page or the All page."""
-        page = f"/c/{quote(view)}" if view and cfg.channel(view) else "/"
+        page = "/make" if view == MAKE else f"/c/{quote(view)}" if view and cfg.channel(view) else "/"
         return RedirectResponse(f"{page}?msg={quote(msg)}", status_code=303)
 
     def save_edits(clip_id: str, title: str | None, caption: str | None) -> None:
@@ -63,6 +63,10 @@ def create_app(cfg: Config, *, uploaders: dict[str, Uploader] | None = None) -> 
     @app.get("/", response_class=HTMLResponse)
     def index(msg: str = ""):
         return render_page(cfg, msg)
+
+    @app.get("/make", response_class=HTMLResponse)
+    def make_page(msg: str = ""):
+        return render_make_page(cfg, msg)
 
     @app.get("/c/{channel}", response_class=HTMLResponse)
     def channel_page(channel: str, msg: str = ""):
@@ -212,7 +216,11 @@ def render_page(cfg: Config, msg: str = "", view: str | None = None) -> str:
         key=lambda c: c.posted_at or c.created_at, reverse=True,
     )[:RECENT_LIMIT]
 
-    parts = [_tabs(cfg, view, all_pending), _banners(cfg, msg, view), _upload_box(cfg, view)]
+    parts = [_tabs(cfg, view, all_pending), _banners(cfg, msg, view)]
+    busy = sum(1 for j in uploads.jobs.values() if not j["done"])
+    if busy:
+        parts.append(f'<a class="banner info" href="/make">Making clips from {busy} '
+                     f'video{"s" if busy != 1 else ""}/link{"s" if busy != 1 else ""}: see progress</a>')
     parts.append(f"<h2>Review queue ({len(pending)})</h2>")
     parts += [_card(c, cfg, view) for c in pending] or ['<p class="muted">Nothing to review. Nice.</p>']
     if waiting:
@@ -226,14 +234,17 @@ def render_page(cfg: Config, msg: str = "", view: str | None = None) -> str:
 
 
 def _tabs(cfg: Config, view: str | None, all_pending: list[Clip]) -> str:
-    """Tabs: All + one per YouTube channel, each with how many clips wait for review."""
-    if not cfg.enable_youtube or len(cfg.channels()) < 2:
-        return ""
-    tabs = [f'<a class="tab{" on" if view is None else ""}" href="/">All ({len(all_pending)})</a>']
-    for ch in cfg.channels():
-        n = sum(1 for c in all_pending if _route(c, cfg) == ch.name)
-        on = " on" if view == ch.name else ""
-        tabs.append(f'<a class="tab{on}" href="/c/{esc(ch.name)}">{esc(ch.label)} ({n})</a>')
+    """Tabs: All + one per YouTube channel (with clips waiting for review) + Make clips."""
+    tabs = [f'<a class="tab{" on" if view is None else ""}" href="/">'
+            f'{"All" if len(cfg.channels()) > 1 else "Review"} ({len(all_pending)})</a>']
+    if cfg.enable_youtube and len(cfg.channels()) > 1:
+        for ch in cfg.channels():
+            n = sum(1 for c in all_pending if _route(c, cfg) == ch.name)
+            on = " on" if view == ch.name else ""
+            tabs.append(f'<a class="tab{on}" href="/c/{esc(ch.name)}">{esc(ch.label)} ({n})</a>')
+    busy = sum(1 for j in uploads.jobs.values() if not j["done"])
+    tabs.append(f'<a class="tab{" on" if view == MAKE else ""}" href="/make">'
+                f'Make clips{f" ({busy})" if busy else ""}</a>')
     return f'<nav class="tabs">{"".join(tabs)}</nav>'
 
 
@@ -265,36 +276,87 @@ def _banners(cfg: Config, msg: str, view: str | None = None) -> str:
     return "\n".join(out)
 
 
-def _upload_box(cfg: Config, view: str | None) -> str:
-    """Drop a video -> ClipBot makes clips from it. Plus the progress of recent uploads."""
+MAKE = "make"   # the `view` value of the Make clips page
+
+
+def render_make_page(cfg: Config, msg: str = "") -> str:
+    """Make clips from a video file or from Twitch/YouTube links, and watch them being made."""
+    all_pending = db.get_by_status(cfg.db_path, ClipStatus.PENDING_REVIEW)
     names = [s.twitch_login for s in cfg.streamers if s.permission is True]
-    if view is not None:   # on a channel page, list that channel's streamers first
-        names.sort(key=lambda n: _route(Clip(streamer=n), cfg) != view)
     options = "".join(f'<option value="{esc(n)}">{esc(n)}</option>' for n in names)
-    rows = "".join(
-        f'<div class="muted">{esc(j["name"])} · {esc(j["streamer"])} · {esc(j["state"])}</div>'
-        for j in reversed(list(uploads.jobs.values())))
-    return f"""
-<details class="card upload"{" open" if any(not j["done"] for j in uploads.jobs.values()) else ""}>
-  <summary>Make clips from a video</summary>
+    parts = [_tabs(cfg, MAKE, all_pending)]
+    if msg:
+        parts.append(f'<div class="banner info">{esc(msg)}</div>')
+    parts.append(f"""
+<div class="card upload">
+  <h2>From links</h2>
+  <form method="post" action="/upload-links" id="link-form">
+    <input type="hidden" name="view" value="{MAKE}">
+    <label>Twitch VOD or YouTube links, one per line (up to {uploads.MAX_LINKS}). Add ?t=2h15m to start there.
+      <textarea name="links" id="links" rows="5" placeholder="https://www.twitch.tv/videos/1234567890?t=2h15m" required></textarea></label>
+    <label>Whose streams?
+      <select name="streamer"><option value="">Work it out from each link</option>{options}</select></label>
+    <button class="btn" id="make-clips">Make clips from links</button>
+  </form>
+</div>
+<div class="card upload">
+  <h2>From a video file</h2>
   <form method="post" action="/upload" enctype="multipart/form-data">
-    <input type="hidden" name="view" value="{esc(view or "")}">
-    <label>Video (a short clip, or a whole stream: ClipBot finds the best moments)
+    <input type="hidden" name="view" value="{MAKE}">
+    <label>A short clip, or a whole stream (ClipBot finds the best moments)
       <input type="file" name="video" accept="video/*" required></label>
     <label>Whose stream is it? (sets the facecam crop, the credit and the YouTube channel)
       <select name="streamer">{options}</select></label>
     <button class="btn">Upload</button>
   </form>
-  <form method="post" action="/upload-links" id="link-form">
-    <input type="hidden" name="view" value="{esc(view or "")}">
-    <label>Or paste Twitch VOD / YouTube links, one per line (up to 20)
-      <textarea name="links" id="links" rows="4" placeholder="https://www.twitch.tv/videos/1234567890" required></textarea></label>
-    <label>Whose streams?
-      <select name="streamer"><option value="">Work it out from each link</option>{options}</select></label>
-    <button class="btn" id="make-clips">Make clips from links</button>
-  </form>
-  {rows}
-</details>"""
+</div>""")
+
+    jobs = list(reversed(list(uploads.jobs.values())))
+    busy = [j for j in jobs if not j["done"]]
+    parts.append(f"<h2>Working on ({len(busy)})</h2>")
+    parts += [_job_row(j) for j in busy] or ['<p class="muted">Nothing right now.</p>']
+    done = [j for j in jobs if j["done"]]
+    if done:
+        parts.append("<h2>Finished</h2>")
+        parts += [_job_row(j) for j in done]
+
+    made = db.get_uploaded(cfg.db_path)
+    parts.append(f"<h2>Clips made from your videos and links ({len(made)})</h2>")
+    parts += [_made_row(c) for c in made] or ['<p class="muted">None yet.</p>']
+    if busy:   # refresh the progress by itself, but never while you're typing a link or picking a file
+        parts.append(AUTO_REFRESH)
+    return PAGE.replace("{{HEADING}}", "Make clips").replace("{{BODY}}", "\n".join(parts))
+
+
+AUTO_REFRESH = """<script>
+  setInterval(function () {
+    var typing = document.getElementById('links').value.trim() ||
+                 document.querySelector('input[type=file]').files.length ||
+                 ['TEXTAREA', 'INPUT', 'SELECT'].indexOf((document.activeElement || {}).tagName) >= 0;
+    if (!typing) { location.replace('/make'); }
+  }, 15000);
+</script>"""
+
+
+def _job_row(job: dict) -> str:
+    state = job["state"]
+    cls = "failed" if state.startswith("failed") else "posted" if job["done"] and job["clips"] else ""
+    return f"""
+<div class="mini">
+  <div class="job"><b>{esc(job["name"])}</b><br><span class="muted">{esc(job["streamer"])}</span></div>
+  <span class="status {cls}">{esc(state)}</span>
+</div>"""
+
+
+def _made_row(clip: Clip) -> str:
+    score = f" · score {clip.virality_score:g}/10" if clip.virality_score is not None else ""
+    title = clip.title or "(not written yet)"
+    review = ' <a href="/">review</a>' if clip.status == ClipStatus.PENDING_REVIEW else ""
+    return f"""
+<div class="mini">
+  <div class="job"><b>{esc(title)}</b><br><span class="muted">{esc(clip.streamer)}{score}</span>{review}</div>
+  <span class="status {esc(clip.status.value)}">{esc(clip.status.value.replace("_", " "))}</span>
+</div>"""
 
 
 def _hashtag_text(clip: Clip) -> str:
@@ -420,9 +482,10 @@ PAGE = """<!doctype html>
   .status { font-size:13px; padding:4px 8px; border-radius:8px; background:#2a2d38; white-space:nowrap; }
   .status.posted { background:#123d24; color:#8ff0b4; }
   .status.failed, .status.rejected { background:#3a1416; color:#ffb4b6; }
-  .upload summary { font-weight:700; cursor:pointer; }
+  .upload h2 { margin-top:0; }
+  .job { min-width:0; overflow-wrap:anywhere; }
+  a.banner { display:block; text-decoration:none; color:inherit; }
   .upload .btn { width:100%; margin:6px 0; }
-  .upload form + form { margin-top:14px; border-top:1px solid var(--line); padding-top:10px; }
   .upload textarea { box-sizing:border-box; }
   select { width:100%; margin-top:4px; padding:12px; font-size:16px; color:var(--text);
            background:#0f1117; border:1px solid var(--line); border-radius:10px; }

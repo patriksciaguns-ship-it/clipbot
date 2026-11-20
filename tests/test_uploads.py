@@ -1,4 +1,5 @@
 """Drop a video on the dashboard -> ClipBot cuts clips from it."""
+import asyncio
 import json
 import subprocess
 from datetime import timedelta
@@ -110,7 +111,7 @@ def test_dashboard_upload_saves_and_starts_a_job(cfg, monkeypatch):
     started = []
     monkeypatch.setattr(uploads, "start", lambda cfg_, path, streamer, job: started.append((path, streamer)))
     client = TestClient(create_app(cfg, uploaders={"youtube": None}))
-    assert "Make clips from a video" in client.get("/").text
+    assert "From a video file" in client.get("/make").text
     r = client.post("/upload", data={"streamer": "allowed_streamer"},
                     files={"video": ("../../evil name.mp4", b"12345", "video/mp4")}, follow_redirects=False)
     assert r.status_code == 303 and "Finding" in r.headers["location"]
@@ -149,7 +150,7 @@ def test_dashboard_links_start_one_job_each(cfg, monkeypatch):
     started = []
     monkeypatch.setattr(uploads, "start_link", lambda cfg_, url, streamer, job: started.append((url, streamer)))
     client = TestClient(create_app(cfg, uploaders={"youtube": None}))
-    assert "Make clips from links" in client.get("/").text
+    assert "Make clips from links" in client.get("/make").text
     r = client.post("/upload-links", data={"links": "https://www.twitch.tv/videos/1\n\nhttps://www.twitch.tv/videos/2 ",
                                            "streamer": ""}, follow_redirects=False)
     assert r.status_code == 303
@@ -257,3 +258,69 @@ async def test_link_is_downloaded_then_clipped(cfg, tmp_path, monkeypatch):
                                       ("https://youtu.be/x?t=90", 90), ("https://www.twitch.tv/videos/1?t=junk", 0)])
 def test_link_start_reads_the_timestamp(url, sec):
     assert uploads.link_start(url) == sec
+
+
+def test_make_page_has_its_own_tab_forms_progress_and_clips(cfg, monkeypatch):
+    monkeypatch.setattr(uploads, "start_link", lambda *a: None)
+    uploads.jobs.clear()
+    clip = Clip(streamer="allowed_streamer", twitch_clip_id="upload-x-0", source_url="upload://a.mp4#t=0",
+                title="Bike flies off the pier", virality_score=8.0)
+    db.insert_clip(cfg.db_path, clip)
+    db.update_status(cfg.db_path, clip.id, ClipStatus.PENDING_REVIEW)
+    client = TestClient(create_app(cfg, uploaders={"youtube": None}))
+
+    home = client.get("/").text
+    assert 'href="/make"' in home and "From a video file" not in home       # forms moved off the review page
+
+    r = client.post("/upload-links", data={"links": "https://www.twitch.tv/videos/7", "view": "make"},
+                    follow_redirects=False)
+    assert r.headers["location"].startswith("/make?msg=")                   # you stay on the make page
+
+    page = client.get("/make").text
+    assert "Make clips from links" in page and "From a video file" in page
+    assert "Working on (1)" in page and "https://www.twitch.tv/videos/7" in page
+    assert "Bike flies off the pier" in page and "score 8/10" in page
+    assert "location.replace('/make')" in page                               # refreshes while busy
+    assert "Making clips from 1" in client.get("/").text                     # review page points here
+
+
+def test_make_page_does_not_refresh_when_nothing_is_running(cfg):
+    uploads.jobs.clear()
+    page = TestClient(create_app(cfg, uploaders={"youtube": None})).get("/make").text
+    assert "Nothing right now" in page and "location.replace" not in page
+
+
+async def test_queue_survives_a_restart(cfg, tmp_path, monkeypatch):
+    """Links still waiting when ClipBot stops are started again, in order, after it comes back."""
+    uploads.jobs.clear()
+    monkeypatch.setattr(uploads, "_queue_file", None)
+    ran = []
+    async def hold(cfg_, url, streamer, job_id):          # a download that never ends (until cancelled)
+        ran.append(url)
+        await asyncio.Event().wait()
+    monkeypatch.setattr(uploads, "process_link", hold)
+    uploads.resume(cfg)                                   # first start: empty queue, file location set
+    a = uploads.new_job("https://www.twitch.tv/videos/1", "?")
+    uploads.start_link(cfg, "https://www.twitch.tv/videos/1", None, a)
+    b = uploads.new_job("https://www.twitch.tv/videos/2", "allowed_streamer")
+    uploads.start_link(cfg, "https://www.twitch.tv/videos/2", "allowed_streamer", b)
+    done = uploads.new_job("old.mp4", "allowed_streamer")
+    uploads._set(done, "done: 3 clips sent to editing", done=True)
+    gone = uploads.new_job("lost.mp4", "allowed_streamer")
+    uploads._remember(gone, file=str(tmp_path / "lost.mp4"), streamer="allowed_streamer")
+    await asyncio.sleep(0)
+    for t in list(uploads._tasks):                        # "restart": everything in memory is lost
+        t.cancel()
+    await asyncio.sleep(0)
+    uploads.jobs.clear()
+    ran.clear()
+
+    assert uploads.resume(cfg) == 2
+    await asyncio.sleep(0.05)
+    assert ran == ["https://www.twitch.tv/videos/1"]      # one at a time, in the old order
+    assert uploads.jobs[b]["state"].startswith("waiting in line")
+    assert uploads.jobs[done]["state"].startswith("done")          # finished ones stay finished
+    assert uploads.jobs[gone]["state"].startswith("failed")        # file vanished: said so, not stuck
+    for t in list(uploads._tasks):
+        t.cancel()
+    uploads._queue_file = None

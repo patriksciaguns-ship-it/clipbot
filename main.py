@@ -16,7 +16,7 @@ import socket
 import subprocess
 from pathlib import Path
 
-from clipbot import db, janitor
+from clipbot import db, janitor, uploads
 from clipbot.config import Config, Crop, StreamerConfig, load_config
 from clipbot.detector import run_detector
 from clipbot.editor import edit_clip
@@ -85,6 +85,7 @@ async def run_live(cfg: Config, host: str, port: int) -> None:
     log.info("live mode | watching=%s | auto_post=%s | daily cap=%s | dashboard http://%s:%s",
              allowed, cfg.auto_post, cfg.daily_post_cap, host, port)
     stop = asyncio.Event()
+    uploads.resume(cfg)   # finish links/videos that were still queued when ClipBot last stopped
     tasks = [
         asyncio.create_task(run_detector(cfg, stop=stop), name="detector"),
         asyncio.create_task(pipeline_worker(cfg, stop), name="pipeline"),

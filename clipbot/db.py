@@ -174,6 +174,14 @@ def get_by_status(db_path: str | Path, status: ClipStatus, order_by: str = "crea
     return [_from_row(r) for r in rows]
 
 
+def get_uploaded(db_path: str | Path, limit: int = 60) -> list[Clip]:
+    """Newest clips made from dashboard uploads and links (source_url upload://...)."""
+    with connect(db_path) as conn:
+        rows = conn.execute("SELECT * FROM clips WHERE source_url LIKE 'upload://%' "
+                            "ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
+    return [_from_row(r) for r in rows]
+
+
 def count_posted_since(db_path: str | Path, since: datetime) -> int:
     with connect(db_path) as conn:
         row = conn.execute(

@@ -78,17 +78,79 @@ def new_job(name: str, streamer: str) -> str:
 def _set(job_id: str, state: str, **extra) -> None:
     if job_id in jobs:
         jobs[job_id].update(state=state, **extra)
+        _save()
     log.info("upload %s: %s", job_id, state)
+
+
+# ---------- the queue survives a restart ----------
+# Every job remembers how to start it again ("redo"). The list is written to
+# clips/uploads/queue.json on each change; at startup, resume() puts unfinished jobs back in line.
+
+_queue_file: Path | None = None   # set by resume(); tests leave it None and nothing is written
+
+
+def _save() -> None:
+    if _queue_file is None:
+        return
+    import json
+    try:
+        tmp = _queue_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(jobs, indent=1))
+        tmp.replace(_queue_file)
+    except Exception:
+        log.exception("could not save the upload queue to %s", _queue_file)
+
+
+def resume(cfg: Config) -> int:
+    """Load the saved queue and restart unfinished jobs, oldest first. Returns how many restarted.
+    Needs a running event loop. A job cut off halfway starts that video again from the beginning
+    (its clips can't double up: they're named after the job and the moment's time)."""
+    import json
+    global _queue_file
+    _queue_file = Path(cfg.clips_dir) / "uploads" / "queue.json"
+    _queue_file.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        saved = json.loads(_queue_file.read_text()) if _queue_file.exists() else {}
+    except Exception:
+        log.exception("upload queue file %s is unreadable, starting with an empty queue", _queue_file)
+        saved = {}
+    restarted = 0
+    for job_id, job in saved.items():
+        jobs[job_id] = job
+        if job.get("done"):
+            continue
+        redo = job.get("redo") or {}
+        if redo.get("link"):
+            start_link(cfg, redo["link"], redo.get("streamer"), job_id)
+        elif redo.get("file") and Path(redo["file"]).exists():
+            start(cfg, Path(redo["file"]), redo["streamer"], job_id)
+        else:
+            job.update(state="failed: ClipBot restarted and the video is gone, add it again", done=True)
+            continue
+        job["state"] = "waiting in line (after a restart)"
+        restarted += 1
+    _save()
+    if restarted:
+        log.info("upload queue: restarted %d unfinished jobs after a restart", restarted)
+    return restarted
 
 
 def start(cfg: Config, video: Path, streamer: str, job_id: str) -> None:
     """Process an upload in the background (needs a running event loop)."""
+    _remember(job_id, file=str(video), streamer=streamer)
     _spawn(_queued(job_id, process_upload(cfg, video, streamer, job_id)), job_id)
 
 
 def start_link(cfg: Config, url: str, streamer: str | None, job_id: str) -> None:
     """Download a VOD link, then process it like an upload (in the background)."""
+    _remember(job_id, link=url, streamer=streamer)
     _spawn(_queued(job_id, process_link(cfg, url, streamer, job_id)), job_id)
+
+
+def _remember(job_id: str, **redo) -> None:
+    if job_id in jobs:
+        jobs[job_id]["redo"] = redo
+        _save()
 
 
 def _spawn(coro, job_id: str) -> None:
@@ -101,10 +163,13 @@ _one_at_a_time = asyncio.Semaphore(1)   # 10 VODs at once would fill the disk an
 
 
 async def _queued(job_id: str, coro):
-    if _one_at_a_time.locked():
-        _set(job_id, "waiting in line")
-    async with _one_at_a_time:
-        return await coro
+    try:
+        if _one_at_a_time.locked():
+            _set(job_id, "waiting in line")
+        async with _one_at_a_time:
+            return await coro
+    finally:
+        coro.close()   # stopped while still in line: the job never ran (no-op if it did)
 
 
 # ---------- links (Twitch VODs, YouTube videos) ----------
@@ -159,6 +224,7 @@ async def download_link(url: str, dest: Path, job_id: str, section: tuple[float,
     from clipbot.detector.downloader import _yt_dlp_path
     import re
     dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.unlink(missing_ok=True)        # a half download from before a restart: yt-dlp would keep it
     cut = ["--download-sections", f"*{section[0]:.0f}-{section[1]:.0f}"] if section else []
     proc = await asyncio.create_subprocess_exec(
         _yt_dlp_path(), "--no-playlist", "--newline", "--no-part", "-f", LINK_FORMAT, *cut,
