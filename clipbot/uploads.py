@@ -245,6 +245,121 @@ async def download_link(url: str, dest: Path, job_id: str, section: tuple[float,
     return dest
 
 
+# ---------- fast download: Twitch VODs are a playlist of 10-second pieces ----------
+# yt-dlp hands a section to ffmpeg, which fetches one piece at a time: on a slow Twitch server
+# that ran at 35 KB/s (3 hours of video took most of a day). Fetching 8 pieces at once ran
+# ~13x faster than real time. Anything that isn't a plain playlist (YouTube) uses yt-dlp.
+
+PIECES_AT_ONCE = 8
+PIECE_TRIES = 4
+PIECE_TIMEOUT = 60
+
+
+# httpx logs every request: a 3-hour download is ~1,100 pieces, which would bury the real log lines
+logging.getLogger("httpx").addFilter(lambda record: ".ts " not in record.getMessage())
+
+
+class NotAPlaylist(Exception):
+    pass
+
+
+async def fetch_link(url: str, dest: Path, job_id: str, section: tuple[float, float]) -> Path:
+    try:
+        return await download_pieces(url, dest, job_id, section)
+    except NotAPlaylist as e:
+        log.info("upload %s: %s, downloading with yt-dlp instead", job_id, e)
+        return await download_link(url, dest, job_id, section)
+
+
+async def _playlist_url(url: str) -> str:
+    from clipbot.detector.downloader import _yt_dlp_path
+    proc = await asyncio.create_subprocess_exec(
+        _yt_dlp_path(), "--no-playlist", "-g", "-f", LINK_FORMAT, url,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    out, err = await asyncio.wait_for(proc.communicate(), 60)
+    lines = out.decode().split()
+    if proc.returncode != 0 or len(lines) != 1 or ".m3u8" not in lines[0]:
+        raise NotAPlaylist("not a single video playlist")
+    return lines[0]
+
+
+def parse_playlist(text: str, base: str) -> list[tuple[float, float, str]]:
+    """Media playlist -> [(start, length, url)] for every piece, in order."""
+    from urllib.parse import urljoin
+    if "#EXTINF" not in text:
+        raise NotAPlaylist("playlist has no pieces")
+    if "#EXT-X-KEY" in text and "METHOD=NONE" not in text:
+        raise NotAPlaylist("playlist is encrypted")
+    pieces, t, length = [], 0.0, None
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("#EXTINF:"):
+            length = float(line[8:].split(",")[0])
+        elif line and not line.startswith("#") and length is not None:
+            pieces.append((t, length, urljoin(base, line)))
+            t += length
+            length = None
+    return pieces
+
+
+def pick_pieces(pieces: list[tuple[float, float, str]], start: float, end: float) -> list[tuple[float, float, str]]:
+    return [p for p in pieces if p[0] + p[1] > start and p[0] < end]
+
+
+async def download_pieces(url: str, dest: Path, job_id: str, section: tuple[float, float]) -> Path:
+    import httpx
+    playlist = await _playlist_url(url)
+    async with httpx.AsyncClient(timeout=PIECE_TIMEOUT, follow_redirects=True) as http:
+        resp = await http.get(playlist)
+        resp.raise_for_status()
+        wanted = pick_pieces(parse_playlist(resp.text, playlist), *section)
+        if not wanted:
+            raise RuntimeError(f"no video between {section[0]:.0f}s and {section[1]:.0f}s")
+        log.info("upload %s: fetching %d pieces (%.0f-%.0fs), %d at once", job_id, len(wanted),
+                 wanted[0][0], wanted[-1][0] + wanted[-1][1], PIECES_AT_ONCE)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=f"clipbot_{job_id}_", dir=dest.parent) as work:
+            work_dir = Path(work)
+            gate, got, shown = asyncio.Semaphore(PIECES_AT_ONCE), 0, -10
+
+            async def fetch(i: int, piece_url: str) -> None:
+                nonlocal got, shown
+                async with gate:
+                    for attempt in range(1, PIECE_TRIES + 1):
+                        try:
+                            r = await http.get(piece_url)
+                            r.raise_for_status()
+                            (work_dir / f"{i:06d}.ts").write_bytes(r.content)
+                            break
+                        except Exception as e:
+                            if attempt == PIECE_TRIES:
+                                raise RuntimeError(f"piece {i} failed {PIECE_TRIES} times: {e}")
+                            await asyncio.sleep(2 * attempt)
+                got += 1
+                pct = got * 100 // len(wanted)
+                if pct >= shown + 5:
+                    shown = pct
+                    _set(job_id, f"downloading {pct}%")
+
+            tasks = [asyncio.create_task(fetch(i, u)) for i, (_, _, u) in enumerate(wanted)]
+            try:
+                await asyncio.gather(*tasks)
+            finally:
+                for t in tasks:
+                    t.cancel()
+            joined = work_dir / "all.ts"           # .ts pieces join end to end
+            with joined.open("wb") as out:
+                for i in range(len(wanted)):
+                    piece = work_dir / f"{i:06d}.ts"
+                    out.write(piece.read_bytes())
+                    piece.unlink()
+            _set(job_id, "downloading 100% (packing)")
+            await ffmpeg.run([ffmpeg.ffmpeg_bin(), "-v", "error", "-y", "-i", str(joined), "-c", "copy",
+                              "-avoid_negative_ts", "make_zero", "-movflags", "+faststart", str(dest)])
+    log.info("upload %s: downloaded %s (%.0f MB)", job_id, url, dest.stat().st_size / 1e6)
+    return dest
+
+
 async def process_link(cfg: Config, url: str, streamer: str | None, job_id: str) -> list[str]:
     """Link -> (whose stream?) -> download -> process_upload. Never raises."""
     dest = Path(cfg.clips_dir) / "uploads" / f"{job_id}.mp4"
@@ -264,7 +379,7 @@ async def process_link(cfg: Config, url: str, streamer: str | None, job_id: str)
             section = (start, min(length or start + MAX_LINK_SECONDS, start + MAX_LINK_SECONDS))
             log.info("upload %s: %.1fh video, taking %.0f-%.0fs", job_id, length / 3600, *section)
         _set(job_id, "downloading")
-        await download_link(url, dest, job_id, section)
+        await fetch_link(url, dest, job_id, section or (0.0, length or float(MAX_LINK_SECONDS)))
     except Exception as e:
         log.exception("upload %s (%s) failed", job_id, url)
         _set(job_id, f"failed: {e}", done=True)

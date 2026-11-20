@@ -246,7 +246,7 @@ async def test_link_is_downloaded_then_clipped(cfg, tmp_path, monkeypatch):
         make_video(tmp_path / "v.mp4", 20).replace(dest)
         return dest
     monkeypatch.setattr(uploads, "link_info", owner)
-    monkeypatch.setattr(uploads, "download_link", fake_download)
+    monkeypatch.setattr(uploads, "fetch_link", fake_download)
     job = uploads.new_job("https://www.twitch.tv/videos/1", "?")
     ids = await uploads.process_link(cfg, "https://www.twitch.tv/videos/1?t=5h30m", None, job)
     assert sections == [(19800.0, 19800.0 + uploads.MAX_LINK_SECONDS)]   # 3 hours from ?t=, not 42
@@ -324,3 +324,90 @@ async def test_queue_survives_a_restart(cfg, tmp_path, monkeypatch):
     for t in list(uploads._tasks):
         t.cancel()
     uploads._queue_file = None
+
+
+# ---------- fast piece download ----------
+
+PLAYLIST = """#EXTM3U
+#EXT-X-TARGETDURATION:10
+#EXTINF:10.000,
+0.ts
+#EXTINF:10.000,
+1-muted.ts
+#EXTINF:4.500,
+2.ts
+"""
+
+
+def test_parse_and_pick_pieces():
+    pieces = uploads.parse_playlist(PLAYLIST, "https://cdn.example/vod/720p/index.m3u8")
+    assert pieces == [(0.0, 10.0, "https://cdn.example/vod/720p/0.ts"),
+                      (10.0, 10.0, "https://cdn.example/vod/720p/1-muted.ts"),
+                      (20.0, 4.5, "https://cdn.example/vod/720p/2.ts")]
+    assert [p[0] for p in uploads.pick_pieces(pieces, 12, 21)] == [10.0, 20.0]
+    with pytest.raises(uploads.NotAPlaylist):
+        uploads.parse_playlist("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nv.m3u8\n", "https://x/")
+    with pytest.raises(uploads.NotAPlaylist):
+        uploads.parse_playlist("#EXT-X-KEY:METHOD=AES-128,URI=k\n" + PLAYLIST, "https://x/")
+
+
+@pytest.fixture
+def hls_server(tmp_path):
+    """A local web server with a real 40s video cut into 10s .ts pieces. Piece 1 fails once."""
+    import http.server
+    import threading
+    src = make_video(tmp_path / "src.mp4", 40)
+    site = tmp_path / "site"
+    site.mkdir()
+    subprocess.run([ffmpeg.ffmpeg_bin(), "-v", "error", "-i", str(src), "-c:v", "libx264", "-preset",
+                    "ultrafast", "-g", "100", "-c:a", "copy", "-f", "hls",       # 10s pieces like Twitch
+                    "-hls_time", "10", "-hls_list_size", "0", "-hls_segment_filename", str(site / "%d.ts"),
+                    str(site / "index.m3u8")], check=True)
+    failed = []
+
+    class Handler(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, directory=str(site), **kw)
+
+        def do_GET(self):
+            if self.path == "/1.ts" and not failed:
+                failed.append(1)
+                self.send_error(503)
+                return
+            super().do_GET()
+
+        def log_message(self, *a):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}/index.m3u8", failed
+    server.shutdown()
+
+
+async def test_pieces_download_fast_retries_and_keeps_only_the_section(hls_server, tmp_path, monkeypatch):
+    playlist, failed = hls_server
+    async def fake_playlist_url(url):
+        return playlist
+    monkeypatch.setattr(uploads, "_playlist_url", fake_playlist_url)
+    job = uploads.new_job("https://www.twitch.tv/videos/1", "allowed_streamer")
+    dest = tmp_path / "out" / "v.mp4"
+    await uploads.download_pieces("https://www.twitch.tv/videos/1", dest, job, (12.0, 28.0))
+    info = await ffmpeg.probe(dest)
+    assert failed == [1]                                       # piece 1 failed once and was retried
+    assert 18 <= info.duration <= 22 and info.has_audio        # pieces 10-20 and 20-30 only
+    assert not list(dest.parent.glob("clipbot_*"))             # temp pieces cleaned up
+    assert uploads.jobs[job]["state"].startswith("downloading 100%")
+
+
+async def test_youtube_style_links_fall_back_to_yt_dlp(tmp_path, monkeypatch):
+    async def not_a_playlist(url):
+        raise uploads.NotAPlaylist("not a single video playlist")
+    used = []
+    async def fake_ytdlp(url, dest, job_id, section=None):
+        used.append(section)
+        return dest
+    monkeypatch.setattr(uploads, "_playlist_url", not_a_playlist)
+    monkeypatch.setattr(uploads, "download_link", fake_ytdlp)
+    await uploads.fetch_link("https://youtu.be/x", tmp_path / "v.mp4", "j", (0.0, 60.0))
+    assert used == [(0.0, 60.0)]
