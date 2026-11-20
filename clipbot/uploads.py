@@ -78,9 +78,129 @@ def _set(job_id: str, state: str, **extra) -> None:
 
 def start(cfg: Config, video: Path, streamer: str, job_id: str) -> None:
     """Process an upload in the background (needs a running event loop)."""
-    task = asyncio.create_task(process_upload(cfg, video, streamer, job_id), name=f"upload-{job_id}")
+    _spawn(_queued(job_id, process_upload(cfg, video, streamer, job_id)), job_id)
+
+
+def start_link(cfg: Config, url: str, streamer: str | None, job_id: str) -> None:
+    """Download a VOD link, then process it like an upload (in the background)."""
+    _spawn(_queued(job_id, process_link(cfg, url, streamer, job_id)), job_id)
+
+
+def _spawn(coro, job_id: str) -> None:
+    task = asyncio.create_task(coro, name=f"upload-{job_id}")
     _tasks.add(task)
     task.add_done_callback(_tasks.discard)
+
+
+_one_at_a_time = asyncio.Semaphore(1)   # 10 VODs at once would fill the disk and choke the Mac
+
+
+async def _queued(job_id: str, coro):
+    if _one_at_a_time.locked():
+        _set(job_id, "waiting in line")
+    async with _one_at_a_time:
+        return await coro
+
+
+# ---------- links (Twitch VODs, YouTube videos) ----------
+
+LINK_HOSTS = ("twitch.tv", "youtube.com", "youtu.be")
+LINK_FORMAT = "720p/best[height<=720]/best"   # 720p30: ~1 GB/hour and 4x faster than 1080p60 to fetch
+
+
+def check_link(url: str) -> str:
+    """Return the cleaned link, or raise ValueError saying what's wrong with it."""
+    from urllib.parse import urlparse
+    url = url.strip()
+    host = (urlparse(url).hostname or "").lower()
+    if urlparse(url).scheme not in ("http", "https") or not any(
+            host == h or host.endswith("." + h) for h in LINK_HOSTS):
+        raise ValueError(f"Only Twitch or YouTube links work (got '{url[:80]}')")
+    return url
+
+
+MAX_LINK_SECONDS = 3 * 3600   # a 40-hour marathon VOD is 130 GB: take 3 hours (from ?t= if given)
+
+
+def link_start(url: str) -> float:
+    """The ?t=1h2m3s in a Twitch/YouTube link, in seconds (0 if none)."""
+    import re
+    from urllib.parse import parse_qs, urlparse
+    t = (parse_qs(urlparse(url).query).get("t") or [""])[0]
+    if t.isdigit():
+        return float(t)
+    m = re.fullmatch(r"(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?", t)
+    return float(int(m[1] or 0) * 3600 + int(m[2] or 0) * 60 + int(m[3] or 0)) if t and m else 0.0
+
+
+async def link_info(url: str) -> tuple[str, float]:
+    """(channel login, length in seconds) of a link, asked from yt-dlp without downloading."""
+    from clipbot.detector.downloader import _yt_dlp_path
+    proc = await asyncio.create_subprocess_exec(
+        _yt_dlp_path(), "--skip-download", "--no-playlist", "--print", "%(uploader_id)s %(duration)s", url,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    out, err = await asyncio.wait_for(proc.communicate(), 60)
+    if proc.returncode != 0:
+        raise RuntimeError(f"can't open the link: {err.decode(errors='replace').strip()[-200:]}")
+    owner, _, duration = out.decode().strip().rpartition(" ")
+    try:
+        return owner.lower(), float(duration)
+    except ValueError:
+        return owner.lower() or duration.lower(), 0.0
+
+
+async def download_link(url: str, dest: Path, job_id: str, section: tuple[float, float] | None = None) -> Path:
+    """Download a VOD (or just `section`, in seconds) with yt-dlp, showing progress on the dashboard."""
+    from clipbot.detector.downloader import _yt_dlp_path
+    import re
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    cut = ["--download-sections", f"*{section[0]:.0f}-{section[1]:.0f}"] if section else []
+    proc = await asyncio.create_subprocess_exec(
+        _yt_dlp_path(), "--no-playlist", "--newline", "--no-part", "-f", LINK_FORMAT, *cut,
+        "--merge-output-format", "mp4", "-o", str(dest), url,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+    shown, tail = -10, []
+    async for raw in proc.stdout:
+        line = raw.decode(errors="replace").strip()
+        tail = (tail + [line])[-5:]
+        m = re.search(r"\[download\]\s+([\d.]+)%", line)
+        if m and float(m.group(1)) >= shown + 5:
+            shown = int(float(m.group(1)))
+            _set(job_id, f"downloading {shown}%")
+    await proc.wait()
+    if proc.returncode != 0 or not dest.exists() or dest.stat().st_size == 0:
+        raise RuntimeError(f"download failed: {' | '.join(tail)[-300:]}")
+    log.info("upload %s: downloaded %s (%.0f MB)", job_id, url, dest.stat().st_size / 1e6)
+    return dest
+
+
+async def process_link(cfg: Config, url: str, streamer: str | None, job_id: str) -> list[str]:
+    """Link -> (whose stream?) -> download -> process_upload. Never raises."""
+    dest = Path(cfg.clips_dir) / "uploads" / f"{job_id}.mp4"
+    try:
+        _set(job_id, "checking the link")
+        owner, length = await link_info(url)
+        if not streamer:
+            s = cfg.streamer(owner)
+            if s is None or s.permission is not True:
+                raise RuntimeError(f"'{owner}' isn't one of your streamers with permission")
+            streamer = s.twitch_login
+            if job_id in jobs:
+                jobs[job_id]["streamer"] = streamer
+        start = link_start(url)
+        section = None
+        if start or length > MAX_LINK_SECONDS:
+            section = (start, min(length or start + MAX_LINK_SECONDS, start + MAX_LINK_SECONDS))
+            log.info("upload %s: %.1fh video, taking %.0f-%.0fs", job_id, length / 3600, *section)
+        _set(job_id, "downloading")
+        await download_link(url, dest, job_id, section)
+    except Exception as e:
+        log.exception("upload %s (%s) failed", job_id, url)
+        _set(job_id, f"failed: {e}", done=True)
+        for leftover in dest.parent.glob(f"{job_id}*"):    # half-downloaded files
+            leftover.unlink(missing_ok=True)
+        return []
+    return await process_upload(cfg, dest, streamer, job_id)
 
 
 async def process_upload(cfg: Config, video: Path, streamer: str, job_id: str) -> list[str]:

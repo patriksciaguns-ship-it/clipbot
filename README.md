@@ -138,6 +138,14 @@ clips". For those, ClipBot records the stream itself: it keeps the last 60 secon
 cuts the clip from that when chat spikes. Set `record: true` on a streamer to do this from launch;
 ClipBot also switches a channel to recording automatically the first time Twitch refuses a clip.
 
+### From a Twitch VOD / YouTube link
+
+In the same box, paste up to 20 links (one per line) and press **Make clips from links**. Leave
+"Whose streams?" on *Work it out from each link*: ClipBot checks each link's channel and refuses
+anyone without `permission: true`. Links are done one at a time. Each takes at most 3 hours of
+video (720p, ~1 GB/hour, ~4x faster than real time to download); add `?t=5h30m` to a link to
+start there instead of at the beginning.
+
 ## How clips are judged
 
 The writer sends Claude the transcript, the chat around the moment, and a timestamped frame every

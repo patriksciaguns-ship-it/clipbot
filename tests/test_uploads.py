@@ -125,3 +125,76 @@ def test_dashboard_upload_refuses_bad_input(cfg, monkeypatch, streamer, name):
     client = TestClient(create_app(cfg, uploaders={"youtube": None}))
     r = client.post("/upload", data={"streamer": streamer}, files={"video": (name, b"x", "video/mp4")})
     assert r.status_code == 400
+
+
+# ---------- links ----------
+
+@pytest.mark.parametrize("url, ok", [
+    ("https://www.twitch.tv/videos/2345678901", True),
+    ("https://youtu.be/abc", True),
+    ("https://evil.com/twitch.tv/videos/1", False),
+    ("https://nottwitch.tv/videos/1", False),
+    ("file:///etc/passwd", False),
+])
+def test_check_link_only_allows_twitch_and_youtube(url, ok):
+    if ok:
+        assert uploads.check_link(" " + url + " ") == url
+    else:
+        with pytest.raises(ValueError):
+            uploads.check_link(url)
+
+
+def test_dashboard_links_start_one_job_each(cfg, monkeypatch):
+    started = []
+    monkeypatch.setattr(uploads, "start_link", lambda cfg_, url, streamer, job: started.append((url, streamer)))
+    client = TestClient(create_app(cfg, uploaders={"youtube": None}))
+    assert "Make clips from links" in client.get("/").text
+    r = client.post("/upload-links", data={"links": "https://www.twitch.tv/videos/1\n\nhttps://www.twitch.tv/videos/2 ",
+                                           "streamer": ""}, follow_redirects=False)
+    assert r.status_code == 303
+    assert started == [("https://www.twitch.tv/videos/1", None), ("https://www.twitch.tv/videos/2", None)]
+
+
+@pytest.mark.parametrize("links, streamer", [("https://evil.com/x", ""), ("", ""),
+                                             ("https://www.twitch.tv/videos/1", "no_permission")])
+def test_dashboard_links_refuse_bad_input(cfg, monkeypatch, links, streamer):
+    monkeypatch.setattr(uploads, "start_link", lambda *a: pytest.fail("must not start"))
+    client = TestClient(create_app(cfg, uploaders={"youtube": None}))
+    r = client.post("/upload-links", data={"links": links, "streamer": streamer})
+    assert r.status_code in (400, 422)
+
+
+async def test_link_from_a_streamer_without_permission_is_refused(cfg, monkeypatch):
+    async def owner(url):
+        return "no_permission", 600.0
+    async def must_not_download(*a):
+        pytest.fail("must not download")
+    monkeypatch.setattr(uploads, "link_info", owner)
+    monkeypatch.setattr(uploads, "download_link", must_not_download)
+    job = uploads.new_job("https://www.twitch.tv/videos/1", "?")
+    assert await uploads.process_link(cfg, "https://www.twitch.tv/videos/1", None, job) == []
+    assert "permission" in uploads.jobs[job]["state"]
+
+
+async def test_link_is_downloaded_then_clipped(cfg, tmp_path, monkeypatch):
+    async def owner(url):
+        return "allowed_streamer", 42 * 3600.0
+    sections = []
+    async def fake_download(url, dest, job_id, section=None):
+        sections.append(section)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        make_video(tmp_path / "v.mp4", 20).replace(dest)
+        return dest
+    monkeypatch.setattr(uploads, "link_info", owner)
+    monkeypatch.setattr(uploads, "download_link", fake_download)
+    job = uploads.new_job("https://www.twitch.tv/videos/1", "?")
+    ids = await uploads.process_link(cfg, "https://www.twitch.tv/videos/1?t=5h30m", None, job)
+    assert sections == [(19800.0, 19800.0 + uploads.MAX_LINK_SECONDS)]   # 3 hours from ?t=, not 42
+    assert len(ids) == 1 and uploads.jobs[job]["streamer"] == "allowed_streamer"
+    assert db.get_clip(cfg.db_path, ids[0]).status == ClipStatus.DOWNLOADED
+
+
+@pytest.mark.parametrize("url, sec", [("https://www.twitch.tv/videos/1", 0), ("https://www.twitch.tv/videos/1?t=1h2m3s", 3723),
+                                      ("https://youtu.be/x?t=90", 90), ("https://www.twitch.tv/videos/1?t=junk", 0)])
+def test_link_start_reads_the_timestamp(url, sec):
+    assert uploads.link_start(url) == sec

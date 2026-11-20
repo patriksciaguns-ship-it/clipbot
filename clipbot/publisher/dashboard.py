@@ -128,6 +128,30 @@ def create_app(cfg: Config, *, uploaders: dict[str, Uploader] | None = None) -> 
         uploads.start(cfg, dest, s.twitch_login, job_id)
         return back(f"Got {name}. Finding the best moments: clips show up here when they're ready.", view)
 
+    @app.post("/upload-links")
+    def upload_links(links: str = Form(...), streamer: str = Form(""), view: str = Form("")):
+        """Paste Twitch VOD / YouTube links (one per line): each is downloaded and clipped in turn."""
+        s = None
+        if streamer:
+            s = cfg.streamer(streamer)
+            if s is None or s.permission is not True:
+                raise HTTPException(400, f"Pick a streamer from the list (got '{streamer}')")
+        urls = [u for u in links.split() if u.strip()]
+        if not urls:
+            raise HTTPException(400, "Paste at least one link")
+        if len(urls) > 20:
+            raise HTTPException(400, f"At most 20 links at once (got {len(urls)})")
+        try:
+            urls = [uploads.check_link(u) for u in urls]
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        for url in urls:
+            job_id = uploads.new_job(url, s.twitch_login if s else "?")
+            log.info("upload %s: link %s for %s", job_id, url, s.twitch_login if s else "(auto)")
+            uploads.start_link(cfg, url, s.twitch_login if s else None, job_id)
+        return back(f"Got {len(urls)} link{'s' if len(urls) != 1 else ''}. They're done one at a time: "
+                    "reload to see progress.", view)
+
     @app.post("/clips/{clip_id}/reject")
     def reject(clip_id: str, note: str = Form(None), view: str = Form("")):
         clip = get_or_404(clip_id)
@@ -242,6 +266,14 @@ def _upload_box(cfg: Config, view: str | None) -> str:
     <label>Whose stream is it? (sets the facecam crop, the credit and the YouTube channel)
       <select name="streamer">{options}</select></label>
     <button class="btn">Upload</button>
+  </form>
+  <form method="post" action="/upload-links" id="link-form">
+    <input type="hidden" name="view" value="{esc(view or "")}">
+    <label>Or paste Twitch VOD / YouTube links, one per line (up to 20)
+      <textarea name="links" id="links" rows="4" placeholder="https://www.twitch.tv/videos/1234567890" required></textarea></label>
+    <label>Whose streams?
+      <select name="streamer"><option value="">Work it out from each link</option>{options}</select></label>
+    <button class="btn" id="make-clips">Make clips from links</button>
   </form>
   {rows}
 </details>"""
@@ -372,6 +404,8 @@ PAGE = """<!doctype html>
   .status.failed, .status.rejected { background:#3a1416; color:#ffb4b6; }
   .upload summary { font-weight:700; cursor:pointer; }
   .upload .btn { width:100%; margin:6px 0; }
+  .upload form + form { margin-top:14px; border-top:1px solid var(--line); padding-top:10px; }
+  .upload textarea { box-sizing:border-box; }
   select { width:100%; margin-top:4px; padding:12px; font-size:16px; color:var(--text);
            background:#0f1117; border:1px solid var(--line); border-radius:10px; }
   .tabs { display:flex; gap:8px; overflow-x:auto; margin:4px 0 12px; }
