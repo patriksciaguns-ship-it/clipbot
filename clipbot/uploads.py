@@ -138,13 +138,13 @@ def resume(cfg: Config) -> int:
 def start(cfg: Config, video: Path, streamer: str, job_id: str) -> None:
     """Process an upload in the background (needs a running event loop)."""
     _remember(job_id, file=str(video), streamer=streamer)
-    _spawn(_queued(job_id, process_upload(cfg, video, streamer, job_id)), job_id)
+    _spawn(_file_job(cfg, video, streamer, job_id), job_id)
 
 
 def start_link(cfg: Config, url: str, streamer: str | None, job_id: str) -> None:
     """Download a VOD link, then process it like an upload (in the background)."""
     _remember(job_id, link=url, streamer=streamer)
-    _spawn(_queued(job_id, process_link(cfg, url, streamer, job_id)), job_id)
+    _spawn(_link_job(cfg, url, streamer, job_id), job_id)
 
 
 def _remember(job_id: str, **redo) -> None:
@@ -159,17 +159,34 @@ def _spawn(coro, job_id: str) -> None:
     task.add_done_callback(_tasks.discard)
 
 
-_one_at_a_time = asyncio.Semaphore(1)   # 10 VODs at once would fill the disk and choke the Mac
+# Downloading uses the internet, watching uses the Mac and Claude: do both at once, in order.
+# The next link downloads while the current one is watched. At most 2 videos (~3 GB each) are
+# on disk at a time, so a fast download can't run ahead and fill the disk.
+_on_disk = asyncio.Semaphore(2)
+_downloading = asyncio.Semaphore(1)
+_watching = asyncio.Semaphore(1)     # whisper + Claude: one video at a time keeps the Mac usable
 
 
-async def _queued(job_id: str, coro):
-    try:
-        if _one_at_a_time.locked():
-            _set(job_id, "waiting in line")
-        async with _one_at_a_time:
-            return await coro
-    finally:
-        coro.close()   # stopped while still in line: the job never ran (no-op if it did)
+async def _watch(cfg: Config, video: Path, streamer: str, job_id: str) -> list[str]:
+    if _watching.locked():
+        _set(job_id, "downloaded, waiting its turn to be watched")
+    async with _watching:
+        return await process_upload(cfg, video, streamer, job_id)
+
+
+async def _link_job(cfg: Config, url: str, streamer: str | None, job_id: str) -> list[str]:
+    if _on_disk.locked() or _downloading.locked():
+        _set(job_id, "waiting in line")
+    async with _on_disk:
+        async with _downloading:
+            got = await _download_step(cfg, url, streamer, job_id)
+        if got is None:
+            return []
+        return await _watch(cfg, *got, job_id)
+
+
+async def _file_job(cfg: Config, video: Path, streamer: str, job_id: str) -> list[str]:
+    return await _watch(cfg, video, streamer, job_id)
 
 
 # ---------- links (Twitch VODs, YouTube videos) ----------
@@ -365,8 +382,9 @@ async def download_pieces(url: str, dest: Path, job_id: str, section: tuple[floa
     return dest
 
 
-async def process_link(cfg: Config, url: str, streamer: str | None, job_id: str) -> list[str]:
-    """Link -> (whose stream?) -> download -> process_upload. Never raises."""
+async def _download_step(cfg: Config, url: str, streamer: str | None, job_id: str) -> tuple[Path, str] | None:
+    """Link -> (whose stream?) -> downloaded file. Returns (file, streamer), or None if it failed
+    (the job then says why). Raises only CancelledError (ClipBot stopping: resumed next start)."""
     dest = Path(cfg.clips_dir) / "uploads" / f"{job_id}.mp4"
     try:
         _set(job_id, "checking the link")
@@ -385,13 +403,19 @@ async def process_link(cfg: Config, url: str, streamer: str | None, job_id: str)
             log.info("upload %s: %.1fh video, taking %.0f-%.0fs", job_id, length / 3600, *section)
         _set(job_id, "downloading")
         await fetch_link(url, dest, job_id, section or (0.0, length or float(MAX_LINK_SECONDS)))
+        return dest, streamer
     except Exception as e:
         log.exception("upload %s (%s) failed", job_id, url)
         _set(job_id, f"failed: {e}", done=True)
         for leftover in dest.parent.glob(f"{job_id}*"):    # half-downloaded files
             leftover.unlink(missing_ok=True)
-        return []
-    return await process_upload(cfg, dest, streamer, job_id)
+        return None
+
+
+async def process_link(cfg: Config, url: str, streamer: str | None, job_id: str) -> list[str]:
+    """Link -> download -> process_upload, straight through (the queue uses the two steps)."""
+    got = await _download_step(cfg, url, streamer, job_id)
+    return await process_upload(cfg, *got, job_id) if got else []
 
 
 async def process_upload(cfg: Config, video: Path, streamer: str, job_id: str) -> list[str]:
@@ -428,18 +452,31 @@ async def find_moments(cfg: Config, video: Path, duration: float, job_id: str) -
         raise RuntimeError("ANTHROPIC_API_KEY is not set, can't look for moments in a long video")
     found = []
     starts = list(range(0, int(duration), CHUNK_SECONDS))
-    for n, chunk_start in enumerate(starts, 1):
-        _set(job_id, f"watching part {n}/{len(starts)}")
-        chunk_len = min(CHUNK_SECONDS, duration - chunk_start)
-        try:
-            content = await _chunk_content(video, chunk_start, chunk_len)
-            reply = await ask_claude(cfg, content)
-            got = parse_moments(reply, chunk_start, chunk_start + chunk_len)
-            log.info("upload %s: part %d/%d -> %d moments %s", job_id, n, len(starts), len(got),
-                     [(round(s), round(e), sc) for s, e, sc, _ in got])
-            found += got
-        except Exception as e:                  # one bad chunk shouldn't lose the whole video
-            log.warning("upload %s: part %d/%d skipped: %s", job_id, n, len(starts), e)
+    length = {s: min(CHUNK_SECONDS, duration - s) for s in starts}
+
+    def prepare(i: int) -> asyncio.Task | None:
+        return asyncio.create_task(_chunk_content(video, starts[i], length[starts[i]])) if i < len(starts) else None
+
+    upcoming = prepare(0)
+    try:
+        for n, chunk_start in enumerate(starts, 1):
+            _set(job_id, f"watching part {n}/{len(starts)}")
+            current, upcoming = upcoming, None
+            try:
+                content = await current
+                upcoming = prepare(n)           # the Mac readies the next part while Claude looks at this one
+                reply = await ask_claude(cfg, content)
+                got = parse_moments(reply, chunk_start, chunk_start + length[chunk_start])
+                log.info("upload %s: part %d/%d -> %d moments %s", job_id, n, len(starts), len(got),
+                         [(round(s), round(e), sc) for s, e, sc, _ in got])
+                found += got
+            except Exception as e:              # one bad chunk shouldn't lose the whole video
+                log.warning("upload %s: part %d/%d skipped: %s", job_id, n, len(starts), e)
+                if upcoming is None:
+                    upcoming = prepare(n)
+    finally:
+        if upcoming is not None:
+            upcoming.cancel()
     return found
 
 
@@ -450,14 +487,10 @@ async def _chunk_content(video: Path, start: float, length: float) -> list[dict]
         wav = work_dir / "a.wav"
         try:
             await ffmpeg.run(ffmpeg.build_extract_audio_command(video, wav, start, length))
-            _, words = await asyncio.to_thread(captions.transcribe, wav)
-            lines = transcript_lines(words, offset=start)
+            lines = [f"[{start + t:.0f}s] {text}" for t, text in await asyncio.to_thread(captions.transcribe_lines, wav)]
         except Exception as e:
             log.warning("upload: no transcript for %.0f-%.0fs: %s", start, start + length, e)
-        await ffmpeg.run([ffmpeg.ffmpeg_bin(), "-v", "error", "-y", "-ss", f"{start:.2f}", "-t", f"{length:.2f}",
-                          "-i", str(video), "-vf", f"fps=1/{FRAME_EVERY},scale={FRAME_WIDTH}:-2", "-q:v", "6",
-                          str(work_dir / "f%03d.jpg")])
-        frames = sorted(work_dir.glob("f*.jpg"))
+        frames = await _frames(video, start, length, work_dir)
         blocks: list[dict] = [{"type": "text", "text": f"Video chunk {start:.0f}s to {start + length:.0f}s."}]
         for i, f in enumerate(frames):
             blocks.append({"type": "text", "text": f"t={start + i * FRAME_EVERY:.0f}s"})
@@ -466,6 +499,25 @@ async def _chunk_content(video: Path, start: float, length: float) -> list[dict]
     transcript = "\n".join(lines) or "(no speech)"
     blocks.append({"type": "text", "text": f"Transcript:\n{transcript}\n\nFind the best moments. JSON only."})
     return blocks
+
+
+async def _frames(video: Path, start: float, length: float, work_dir: Path) -> list[Path]:
+    """A small frame every FRAME_EVERY seconds. Tries keyframes only first: Twitch has one every
+    2s, so that's 5x faster with the same frames. A video with sparse keyframes (some uploads)
+    would lose frames that way, so then it decodes everything instead."""
+    def grab(fast: bool) -> list[str]:
+        return [ffmpeg.ffmpeg_bin(), "-v", "error", "-y", *(["-skip_frame", "nokey"] if fast else []),
+                "-ss", f"{start:.2f}", "-t", f"{length:.2f}", "-i", str(video),
+                "-vf", f"fps=1/{FRAME_EVERY},scale={FRAME_WIDTH}:-2", "-q:v", "6", str(work_dir / "f%03d.jpg")]
+    expected = int(length // FRAME_EVERY)
+    await ffmpeg.run(grab(fast=True))
+    frames = sorted(work_dir.glob("f*.jpg"))
+    if len(frames) < expected:
+        for f in frames:
+            f.unlink()
+        await ffmpeg.run(grab(fast=False))
+        frames = sorted(work_dir.glob("f*.jpg"))
+    return frames
 
 
 def transcript_lines(words: list[captions.Word], offset: float, max_words: int = 14, gap: float = 1.5) -> list[str]:

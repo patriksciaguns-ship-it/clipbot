@@ -79,8 +79,8 @@ async def test_short_video_becomes_one_clip(cfg, tmp_path):
 
 @needs_ffmpeg
 async def test_long_video_is_cut_at_the_moments_claude_picks(cfg, tmp_path, monkeypatch):
-    video = make_video(tmp_path / "vod.mp4", 75)
-    monkeypatch.setattr(captions, "transcribe", lambda wav: ("", []))
+    video = make_video(tmp_path / "vod.mp4", 75)          # keyframe every 25s: the slow frame path
+    monkeypatch.setattr(captions, "transcribe_lines", lambda wav: [(3.0, "oh my god")])
     seen = []
 
     async def fake_claude(cfg_, content):
@@ -93,6 +93,7 @@ async def test_long_video_is_cut_at_the_moments_claude_picks(cfg, tmp_path, monk
     ids = await uploads.process_upload(cfg, video, "allowed_streamer", uploads.new_job("vod.mp4", "allowed_streamer"))
     assert len(ids) == 1                                             # the score-3 moment is skipped
     assert sum(1 for b in seen[0] if b["type"] == "image") == 13     # 75s -> a frame every 6s
+    assert "[3s] oh my god" in seen[0][-1]["text"]
     clip = db.get_clip(cfg.db_path, ids[0])
     info = await ffmpeg.probe(clip.raw_path)
     assert abs(info.duration - (35 + uploads.PAD_AFTER - (20 - uploads.PAD_BEFORE))) < 0.5
@@ -180,11 +181,11 @@ https://www.twitch.tv/videos/2931998806?t=10h"""
 def test_ten_links_all_start_with_the_real_job_starter(cfg, monkeypatch):
     """The bug: the endpoint ran without an event loop, so the first link crashed the batch (500)."""
     ran = []
-    async def fake_process_link(cfg_, url, streamer, job_id):
+    async def fake_download_step(cfg_, url, streamer, job_id):
         ran.append((url, streamer))
         uploads.jobs[job_id].update(state="done: test", done=True)
-        return []
-    monkeypatch.setattr(uploads, "process_link", fake_process_link)
+        return None
+    monkeypatch.setattr(uploads, "_download_step", fake_download_step)
     uploads.jobs.clear()
     with TestClient(create_app(cfg, uploaders={"youtube": None})) as client:
         r = client.post("/upload-links", data={"links": TEN_VODS, "streamer": ""}, follow_redirects=False)
@@ -298,7 +299,7 @@ async def test_queue_survives_a_restart(cfg, tmp_path, monkeypatch):
     async def hold(cfg_, url, streamer, job_id):          # a download that never ends (until cancelled)
         ran.append(url)
         await asyncio.Event().wait()
-    monkeypatch.setattr(uploads, "process_link", hold)
+    monkeypatch.setattr(uploads, "_download_step", hold)
     uploads.resume(cfg)                                   # first start: empty queue, file location set
     a = uploads.new_job("https://www.twitch.tv/videos/1", "?")
     uploads.start_link(cfg, "https://www.twitch.tv/videos/1", None, a)
