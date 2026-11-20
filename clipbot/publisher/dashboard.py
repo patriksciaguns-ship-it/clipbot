@@ -129,8 +129,10 @@ def create_app(cfg: Config, *, uploaders: dict[str, Uploader] | None = None) -> 
         return back(f"Got {name}. Finding the best moments: clips show up here when they're ready.", view)
 
     @app.post("/upload-links")
-    def upload_links(links: str = Form(...), streamer: str = Form(""), view: str = Form("")):
-        """Paste Twitch VOD / YouTube links (one per line): each is downloaded and clipped in turn."""
+    async def upload_links(links: str = Form(...), streamer: str = Form(""), view: str = Form("")):
+        """Paste Twitch VOD / YouTube links (one per line): each is downloaded and clipped in turn.
+        async on purpose: starting the background jobs needs the server's event loop. A bad link
+        is skipped and reported; it never stops the other links."""
         s = None
         if streamer:
             s = cfg.streamer(streamer)
@@ -139,18 +141,34 @@ def create_app(cfg: Config, *, uploaders: dict[str, Uploader] | None = None) -> 
         urls = [u for u in links.split() if u.strip()]
         if not urls:
             raise HTTPException(400, "Paste at least one link")
-        if len(urls) > 20:
-            raise HTTPException(400, f"At most 20 links at once (got {len(urls)})")
-        try:
-            urls = [uploads.check_link(u) for u in urls]
-        except ValueError as e:
-            raise HTTPException(400, str(e))
-        for url in urls:
+        if len(urls) > uploads.MAX_LINKS:
+            raise HTTPException(400, f"At most {uploads.MAX_LINKS} links at once (got {len(urls)})")
+        busy = {j["name"] for j in uploads.jobs.values() if not j["done"]}
+        started, skipped = 0, []
+        for raw in urls:
+            try:
+                url = uploads.check_link(raw)
+            except ValueError as e:
+                log.warning("upload: skipping link: %s", e)
+                skipped.append(f"{raw[:60]} (not a Twitch/YouTube link)")
+                continue
+            if url in busy:
+                skipped.append(f"{url} (already in the list)")
+                continue
+            busy.add(url)
             job_id = uploads.new_job(url, s.twitch_login if s else "?")
             log.info("upload %s: link %s for %s", job_id, url, s.twitch_login if s else "(auto)")
-            uploads.start_link(cfg, url, s.twitch_login if s else None, job_id)
-        return back(f"Got {len(urls)} link{'s' if len(urls) != 1 else ''}. They're done one at a time: "
-                    "reload to see progress.", view)
+            try:
+                uploads.start_link(cfg, url, s.twitch_login if s else None, job_id)
+                started += 1
+            except Exception as e:                  # never lose the rest of the batch to one link
+                log.exception("upload %s: could not start %s", job_id, url)
+                uploads.jobs.get(job_id, {}).update(state=f"failed: {e}", done=True)
+                skipped.append(f"{url} ({e})")
+        msg = f"Got {started} link{'s' if started != 1 else ''}. They're done one at a time: reload to see progress."
+        if skipped:
+            msg += f" Skipped {len(skipped)}: " + "; ".join(skipped)
+        return back(msg, view)
 
     @app.post("/clips/{clip_id}/reject")
     def reject(clip_id: str, note: str = Form(None), view: str = Form("")):

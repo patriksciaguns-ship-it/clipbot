@@ -37,6 +37,8 @@ MIN_SCORE = 5.0             # lower is skipped; the writer judges each clip agai
 PAD_BEFORE, PAD_AFTER = 4.0, 3.0   # extra room around the moment; the writer cuts it tight later
 MIN_CLIP, MAX_CLIP = 8.0, 45.0
 MAX_TOKENS = 2000
+MAX_LINKS = 20              # links pasted at once
+MAX_JOBS_SHOWN = 30
 
 # Upload jobs, newest last, shown on the dashboard. In memory only: fine for a progress display.
 jobs: dict[str, dict] = {}
@@ -65,8 +67,11 @@ def new_job(name: str, streamer: str) -> str:
     job_id = uuid.uuid4().hex[:8]
     jobs[job_id] = {"name": name, "streamer": streamer, "state": "uploaded", "clips": 0,
                     "started": time.time(), "done": False}
-    while len(jobs) > 10:                       # keep the last 10 for the dashboard
-        jobs.pop(next(iter(jobs)))
+    while len(jobs) > MAX_JOBS_SHOWN:            # forget the oldest *finished* ones
+        old = next((k for k, j in jobs.items() if j["done"]), None)
+        if old is None:
+            break
+        jobs.pop(old)
     return job_id
 
 

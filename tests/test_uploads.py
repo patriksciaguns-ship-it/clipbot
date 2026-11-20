@@ -3,6 +3,7 @@ import json
 import subprocess
 from datetime import timedelta
 from pathlib import Path
+from urllib.parse import unquote
 
 import pytest
 from fastapi.testclient import TestClient
@@ -155,13 +156,71 @@ def test_dashboard_links_start_one_job_each(cfg, monkeypatch):
     assert started == [("https://www.twitch.tv/videos/1", None), ("https://www.twitch.tv/videos/2", None)]
 
 
-@pytest.mark.parametrize("links, streamer", [("https://evil.com/x", ""), ("", ""),
-                                             ("https://www.twitch.tv/videos/1", "no_permission")])
+@pytest.mark.parametrize("links, streamer", [("", ""), ("https://www.twitch.tv/videos/1", "no_permission")])
 def test_dashboard_links_refuse_bad_input(cfg, monkeypatch, links, streamer):
     monkeypatch.setattr(uploads, "start_link", lambda *a: pytest.fail("must not start"))
     client = TestClient(create_app(cfg, uploaders={"youtube": None}))
     r = client.post("/upload-links", data={"links": links, "streamer": streamer})
     assert r.status_code in (400, 422)
+
+
+TEN_VODS = """https://www.twitch.tv/videos/2932305259?t=8h36m18s
+https://www.twitch.tv/videos/2932113307?t=4h49m13s
+https://www.twitch.tv/videos/2932319814?t=12h21m46s
+https://www.twitch.tv/videos/2931998800?t=1h2m3s
+https://www.twitch.tv/videos/2931998801
+https://www.twitch.tv/videos/2931998802?t=30m
+https://www.twitch.tv/videos/2931998803?t=2h
+https://www.twitch.tv/videos/2931998804?t=45s
+https://www.twitch.tv/videos/2931998805?t=3h3m3s
+https://www.twitch.tv/videos/2931998806?t=10h"""
+
+
+def test_ten_links_all_start_with_the_real_job_starter(cfg, monkeypatch):
+    """The bug: the endpoint ran without an event loop, so the first link crashed the batch (500)."""
+    ran = []
+    async def fake_process_link(cfg_, url, streamer, job_id):
+        ran.append((url, streamer))
+        uploads.jobs[job_id].update(state="done: test", done=True)
+        return []
+    monkeypatch.setattr(uploads, "process_link", fake_process_link)
+    uploads.jobs.clear()
+    with TestClient(create_app(cfg, uploaders={"youtube": None})) as client:
+        r = client.post("/upload-links", data={"links": TEN_VODS, "streamer": ""}, follow_redirects=False)
+        assert r.status_code == 303, r.text
+        assert "Got 10 links" in unquote(r.headers["location"])
+        client.get("/")                                   # let the background jobs run
+    assert len(uploads.jobs) == 10
+    assert sorted(u for u, _ in ran) == sorted(TEN_VODS.split()) and all(s is None for _, s in ran)
+
+
+def test_a_bad_link_is_skipped_and_reported_not_a_crash(cfg, monkeypatch):
+    started = []
+    monkeypatch.setattr(uploads, "start_link", lambda cfg_, url, streamer, job: started.append(url))
+    uploads.jobs.clear()
+    client = TestClient(create_app(cfg, uploaders={"youtube": None}))
+    links = "https://www.twitch.tv/videos/1\nhttps://evil.com/x\nhttps://www.twitch.tv/videos/1\nhttps://www.twitch.tv/videos/2"
+    r = client.post("/upload-links", data={"links": links}, follow_redirects=False)
+    msg = unquote(r.headers["location"])
+    assert r.status_code == 303 and "Got 2 links" in msg and "Skipped 2" in msg
+    assert "evil.com" in msg and "already in the list" in msg
+    assert started == ["https://www.twitch.tv/videos/1", "https://www.twitch.tv/videos/2"]
+
+
+def test_one_link_failing_to_start_does_not_drop_the_rest(cfg, monkeypatch):
+    calls = []
+    def flaky(cfg_, url, streamer, job):
+        calls.append(url)
+        if url.endswith("/2"):
+            raise RuntimeError("boom")
+    monkeypatch.setattr(uploads, "start_link", flaky)
+    uploads.jobs.clear()
+    client = TestClient(create_app(cfg, uploaders={"youtube": None}))
+    links = "\n".join(f"https://www.twitch.tv/videos/{i}" for i in (1, 2, 3))
+    r = client.post("/upload-links", data={"links": links}, follow_redirects=False)
+    assert r.status_code == 303 and len(calls) == 3
+    assert "Got 2 links" in unquote(r.headers["location"]) and "boom" in unquote(r.headers["location"])
+    assert [j["state"] for j in uploads.jobs.values()].count("failed: boom") == 1
 
 
 async def test_link_from_a_streamer_without_permission_is_refused(cfg, monkeypatch):
