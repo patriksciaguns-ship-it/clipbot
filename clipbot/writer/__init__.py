@@ -34,13 +34,16 @@ RETRY_BACKOFF_SECONDS = 3.0    # wait before retrying a failed API call (tests s
 
 # Tests replace this with a function that returns a fake client.
 _client_factory = anthropic.AsyncAnthropic
+CLAUDE_TIMEOUT = 120.0   # seconds per call
 _clients: dict = {}   # one reusable client per (factory, key): creating one per clip leaks connections
 
 
 def _get_client(api_key: str):
     key = (_client_factory, api_key)  # holding the factory itself (not its id) keeps keys unique
     if key not in _clients:
-        _clients[key] = _client_factory(api_key=api_key)
+        # A call normally takes 2-20s. Without a limit, a connection dropped by a sleeping Mac
+        # hung for an hour before failing; now it gives up after 2 minutes and retries twice.
+        _clients[key] = _client_factory(api_key=api_key, timeout=CLAUDE_TIMEOUT, max_retries=2)
     return _clients[key]
 
 
