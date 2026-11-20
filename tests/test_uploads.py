@@ -411,3 +411,16 @@ async def test_youtube_style_links_fall_back_to_yt_dlp(tmp_path, monkeypatch):
     monkeypatch.setattr(uploads, "download_link", fake_ytdlp)
     await uploads.fetch_link("https://youtu.be/x", tmp_path / "v.mp4", "j", (0.0, 60.0))
     assert used == [(0.0, 60.0)]
+
+
+async def test_a_download_killed_by_shutdown_is_resumed_not_failed(cfg, monkeypatch):
+    async def owner(url):
+        return "allowed_streamer", 600.0
+    async def killed(url, dest, job_id, section):
+        raise asyncio.CancelledError                 # what download_link raises when yt-dlp is killed
+    monkeypatch.setattr(uploads, "link_info", owner)
+    monkeypatch.setattr(uploads, "fetch_link", killed)
+    job = uploads.new_job("https://www.twitch.tv/videos/1", "?")
+    with pytest.raises(asyncio.CancelledError):
+        await uploads.process_link(cfg, "https://www.twitch.tv/videos/1", None, job)
+    assert not uploads.jobs[job]["done"]             # still unfinished -> resume() restarts it

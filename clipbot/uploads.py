@@ -239,6 +239,11 @@ async def download_link(url: str, dest: Path, job_id: str, section: tuple[float,
             shown = int(float(m.group(1)))
             _set(job_id, f"downloading {shown}%")
     await proc.wait()
+    if proc.returncode < 0 or any("received signal" in line for line in tail):
+        # killed from outside (ClipBot is stopping): not the link's fault. Leave the job
+        # unfinished so it's picked up again at the next start, instead of marking it failed.
+        log.warning("upload %s: download was stopped from outside, it will resume at the next start", job_id)
+        raise asyncio.CancelledError
     if proc.returncode != 0 or not dest.exists() or dest.stat().st_size == 0:
         raise RuntimeError(f"download failed: {' | '.join(tail)[-300:]}")
     log.info("upload %s: downloaded %s (%.0f MB)", job_id, url, dest.stat().st_size / 1e6)
