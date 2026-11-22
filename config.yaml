@@ -81,7 +81,7 @@ streamers:
 thresholds:
   spike_zscore: 4.5        # measured on full 10s windows (2026-11-19: real bursts score 4.5-5.5+, noise 3-4)
   cooldown_seconds: 120
-  min_virality: 6
+  min_virality: 7          # 2026-11-22: you rejected most 6-6.5 clips; only 7+ reach the review queue
   window_seconds: 10
   baseline_seconds: 300
   min_unique_chatters: 8
