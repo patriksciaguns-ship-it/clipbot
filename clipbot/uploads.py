@@ -171,13 +171,23 @@ async def _watch(cfg: Config, video: Path, streamer: str, job_id: str) -> list[s
     if _watching.locked():
         _set(job_id, "downloaded, waiting its turn to be watched")
     async with _watching:
+        if paused:
+            video.unlink(missing_ok=True)
+            _set(job_id, PAUSED_STATE)
+            return []
         return await process_upload(cfg, video, streamer, job_id)
+
+
+PAUSED_STATE = "paused: Claude is out of credits. Add credits, then restart ClipBot"
 
 
 async def _link_job(cfg: Config, url: str, streamer: str | None, job_id: str) -> list[str]:
     if _on_disk.locked() or _downloading.locked():
         _set(job_id, "waiting in line")
     async with _on_disk:
+        if paused:                              # don't download 4 GB that can't be watched
+            _set(job_id, PAUSED_STATE)
+            return []
         async with _downloading:
             got = await _download_step(cfg, url, streamer, job_id)
         if got is None:
@@ -273,12 +283,26 @@ async def download_link(url: str, dest: Path, job_id: str, section: tuple[float,
 # ~13x faster than real time. Anything that isn't a plain playlist (YouTube) uses yt-dlp.
 
 PIECES_AT_ONCE = 8
-PIECE_TRIES = 4
+PIECE_TRIES = 8          # with waits of 2, 4 ... 30s: rides out a short Wi-Fi drop
 PIECE_TIMEOUT = 60
 
 
 # httpx logs every request: a 3-hour download is ~1,100 pieces, which would bury the real log lines
 logging.getLogger("httpx").addFilter(lambda record: ".ts " not in record.getMessage())
+
+
+class OutOfCredits(Exception):
+    """Claude refuses every call (no credits / bad key): no point watching anything."""
+
+
+paused: str | None = None   # set when Claude is out of credits; a restart clears it
+
+
+def _claude_unusable(e: Exception) -> bool:
+    import anthropic
+    text = str(e).lower()
+    return isinstance(e, (anthropic.AuthenticationError, anthropic.PermissionDeniedError)) or (
+        isinstance(e, anthropic.BadRequestError) and ("credit balance" in text or "billing" in text))
 
 
 class NotAPlaylist(Exception):
@@ -305,26 +329,33 @@ async def _playlist_url(url: str) -> str:
     return lines[0]
 
 
-def parse_playlist(text: str, base: str) -> list[tuple[float, float, str]]:
-    """Media playlist -> [(start, length, url)] for every piece, in order."""
+def parse_playlist(text: str, base: str) -> list[tuple[float, float, str, str | None]]:
+    """Media playlist -> [(start, length, url, header url or None)] for every piece, in order.
+    Newer Twitch VODs use MP4 pieces that only play after their header (#EXT-X-MAP)."""
+    import re
     from urllib.parse import urljoin
     if "#EXTINF" not in text:
         raise NotAPlaylist("playlist has no pieces")
     if "#EXT-X-KEY" in text and "METHOD=NONE" not in text:
         raise NotAPlaylist("playlist is encrypted")
-    pieces, t, length = [], 0.0, None
+    pieces, t, length, header = [], 0.0, None, None
     for line in text.splitlines():
         line = line.strip()
-        if line.startswith("#EXTINF:"):
+        if line.startswith("#EXT-X-MAP:"):
+            m = re.search(r'URI="([^"]+)"', line)
+            if not m or "BYTERANGE" in line:
+                raise NotAPlaylist("playlist header is in a form we don't handle")
+            header = urljoin(base, m.group(1))
+        elif line.startswith("#EXTINF:"):
             length = float(line[8:].split(",")[0])
         elif line and not line.startswith("#") and length is not None:
-            pieces.append((t, length, urljoin(base, line)))
+            pieces.append((t, length, urljoin(base, line), header))
             t += length
             length = None
     return pieces
 
 
-def pick_pieces(pieces: list[tuple[float, float, str]], start: float, end: float) -> list[tuple[float, float, str]]:
+def pick_pieces(pieces: list[tuple], start: float, end: float) -> list[tuple]:
     return [p for p in pieces if p[0] + p[1] > start and p[0] < end]
 
 
@@ -344,35 +375,46 @@ async def download_pieces(url: str, dest: Path, job_id: str, section: tuple[floa
             work_dir = Path(work)
             gate, got, shown = asyncio.Semaphore(PIECES_AT_ONCE), 0, -10
 
+            async def get(piece_url: str, what: str) -> bytes:
+                for attempt in range(1, PIECE_TRIES + 1):
+                    try:
+                        r = await http.get(piece_url)
+                        r.raise_for_status()
+                        return r.content
+                    except Exception as e:
+                        if attempt == PIECE_TRIES:
+                            raise RuntimeError(f"{what} failed {PIECE_TRIES} times: {type(e).__name__} {e}".strip())
+                        await asyncio.sleep(min(30, 2 * attempt))
+
+            headers = {}                           # header url -> bytes (MP4-piece VODs)
+            for h in dict.fromkeys(p[3] for p in wanted if p[3]):
+                headers[h] = await get(h, "video header")
+
             async def fetch(i: int, piece_url: str) -> None:
                 nonlocal got, shown
                 async with gate:
-                    for attempt in range(1, PIECE_TRIES + 1):
-                        try:
-                            r = await http.get(piece_url)
-                            r.raise_for_status()
-                            (work_dir / f"{i:06d}.ts").write_bytes(r.content)
-                            break
-                        except Exception as e:
-                            if attempt == PIECE_TRIES:
-                                raise RuntimeError(f"piece {i} failed {PIECE_TRIES} times: {e}")
-                            await asyncio.sleep(2 * attempt)
+                    (work_dir / f"{i:06d}.part").write_bytes(await get(piece_url, f"piece {i}"))
                 got += 1
                 pct = got * 100 // len(wanted)
                 if pct >= shown + 5:
                     shown = pct
                     _set(job_id, f"downloading {pct}%")
 
-            tasks = [asyncio.create_task(fetch(i, u)) for i, (_, _, u) in enumerate(wanted)]
+            tasks = [asyncio.create_task(fetch(i, p[2])) for i, p in enumerate(wanted)]
             try:
                 await asyncio.gather(*tasks)
             finally:
                 for t in tasks:
                     t.cancel()
-            joined = work_dir / "all.ts"           # .ts pieces join end to end
+            # pieces join end to end (.ts as they are; MP4 pieces after their header)
+            joined = work_dir / ("all.mp4" if headers else "all.ts")
             with joined.open("wb") as out:
-                for i in range(len(wanted)):
-                    piece = work_dir / f"{i:06d}.ts"
+                header = None
+                for i, p in enumerate(wanted):
+                    if p[3] and p[3] != header:
+                        header = p[3]
+                        out.write(headers[header])
+                    piece = work_dir / f"{i:06d}.part"
                     out.write(piece.read_bytes())
                     piece.unlink()
             _set(job_id, "downloading 100% (packing)")
@@ -437,6 +479,12 @@ async def process_upload(cfg: Config, video: Path, streamer: str, job_id: str) -
         _set(job_id, f"done: {len(ids)} clips sent to editing" if ids else "done: no good moments found",
              clips=len(ids), done=True)
         return ids
+    except OutOfCredits as e:
+        global paused
+        paused = str(e)
+        log.error("upload %s: Claude is out of credits, pausing all video jobs until a restart: %s", job_id, e)
+        _set(job_id, PAUSED_STATE)              # not done: resume() picks it up after the restart
+        return []
     except Exception as e:
         log.exception("upload %s (%s) failed", job_id, name)
         _set(job_id, f"failed: {e}", done=True)
@@ -471,6 +519,8 @@ async def find_moments(cfg: Config, video: Path, duration: float, job_id: str) -
                          [(round(s), round(e), sc) for s, e, sc, _ in got])
                 found += got
             except Exception as e:              # one bad chunk shouldn't lose the whole video
+                if _claude_unusable(e):
+                    raise OutOfCredits(str(e)) from e
                 log.warning("upload %s: part %d/%d skipped: %s", job_id, n, len(starts), e)
                 if upcoming is None:
                     upcoming = prepare(n)

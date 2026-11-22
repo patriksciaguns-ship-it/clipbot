@@ -342,9 +342,9 @@ PLAYLIST = """#EXTM3U
 
 def test_parse_and_pick_pieces():
     pieces = uploads.parse_playlist(PLAYLIST, "https://cdn.example/vod/720p/index.m3u8")
-    assert pieces == [(0.0, 10.0, "https://cdn.example/vod/720p/0.ts"),
-                      (10.0, 10.0, "https://cdn.example/vod/720p/1-muted.ts"),
-                      (20.0, 4.5, "https://cdn.example/vod/720p/2.ts")]
+    assert pieces == [(0.0, 10.0, "https://cdn.example/vod/720p/0.ts", None),
+                      (10.0, 10.0, "https://cdn.example/vod/720p/1-muted.ts", None),
+                      (20.0, 4.5, "https://cdn.example/vod/720p/2.ts", None)]
     assert [p[0] for p in uploads.pick_pieces(pieces, 12, 21)] == [10.0, 20.0]
     with pytest.raises(uploads.NotAPlaylist):
         uploads.parse_playlist("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nv.m3u8\n", "https://x/")
@@ -352,9 +352,10 @@ def test_parse_and_pick_pieces():
         uploads.parse_playlist("#EXT-X-KEY:METHOD=AES-128,URI=k\n" + PLAYLIST, "https://x/")
 
 
-@pytest.fixture
-def hls_server(tmp_path):
-    """A local web server with a real 40s video cut into 10s .ts pieces. Piece 1 fails once."""
+@pytest.fixture(params=["ts", "fmp4"])
+def hls_server(tmp_path, request):
+    """A local web server with a real 40s video cut into 10s pieces (old .ts style, or the newer
+    MP4 pieces with a header like recent Twitch VODs). Piece 1 fails once."""
     import http.server
     import threading
     src = make_video(tmp_path / "src.mp4", 40)
@@ -362,8 +363,13 @@ def hls_server(tmp_path):
     site.mkdir()
     subprocess.run([ffmpeg.ffmpeg_bin(), "-v", "error", "-i", str(src), "-c:v", "libx264", "-preset",
                     "ultrafast", "-g", "100", "-c:a", "copy", "-f", "hls",       # 10s pieces like Twitch
-                    "-hls_time", "10", "-hls_list_size", "0", "-hls_segment_filename", str(site / "%d.ts"),
+                    "-hls_time", "10", "-hls_list_size", "0",
+                    *(["-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", "init-0.mp4"]
+                      if request.param == "fmp4" else []),
+                    "-hls_segment_filename", str(site / ("%d.mp4" if request.param == "fmp4" else "%d.ts")),
                     str(site / "index.m3u8")], check=True)
+    if request.param == "fmp4":
+        assert "#EXT-X-MAP" in (site / "index.m3u8").read_text()
     failed = []
 
     class Handler(http.server.SimpleHTTPRequestHandler):
@@ -371,7 +377,7 @@ def hls_server(tmp_path):
             super().__init__(*a, directory=str(site), **kw)
 
         def do_GET(self):
-            if self.path == "/1.ts" and not failed:
+            if self.path in ("/1.ts", "/1.mp4") and not failed:
                 failed.append(1)
                 self.send_error(503)
                 return
@@ -425,3 +431,39 @@ async def test_a_download_killed_by_shutdown_is_resumed_not_failed(cfg, monkeypa
     with pytest.raises(asyncio.CancelledError):
         await uploads.process_link(cfg, "https://www.twitch.tv/videos/1", None, job)
     assert not uploads.jobs[job]["done"]             # still unfinished -> resume() restarts it
+
+
+
+def test_mp4_piece_playlists_carry_their_header():
+    text = '#EXTM3U\n#EXT-X-MAP:URI="init-0.mp4"\n#EXTINF:10.000,\n0.mp4\n#EXTINF:10.000,\n1.mp4\n'
+    assert uploads.parse_playlist(text, "https://cdn/v/720p60/index.m3u8") == [
+        (0.0, 10.0, "https://cdn/v/720p60/0.mp4", "https://cdn/v/720p60/init-0.mp4"),
+        (10.0, 10.0, "https://cdn/v/720p60/1.mp4", "https://cdn/v/720p60/init-0.mp4")]
+
+
+async def test_out_of_credits_pauses_the_queue_instead_of_wasting_streams(cfg, tmp_path, monkeypatch):
+    import anthropic
+    import httpx
+    video = make_video(tmp_path / "vod.mp4", 75)
+    monkeypatch.setattr(captions, "transcribe_lines", lambda wav: [])
+    calls = []
+    async def broke(cfg_, content):
+        calls.append(1)
+        raise anthropic.BadRequestError(
+            "Your credit balance is too low to access the Anthropic API.",
+            response=httpx.Response(400, request=httpx.Request("POST", "https://api.anthropic.com")), body=None)
+    monkeypatch.setattr(uploads, "ask_claude", broke)
+    monkeypatch.setattr(uploads, "paused", None)
+    cfg.secrets.anthropic_api_key = "test"
+    job = uploads.new_job("vod.mp4", "allowed_streamer")
+    assert await uploads.process_upload(cfg, video, "allowed_streamer", job) == []
+    assert len(calls) == 1                                   # stopped at the first refusal
+    assert uploads.jobs[job]["state"].startswith("paused") and not uploads.jobs[job]["done"]
+    assert uploads.paused
+
+    nxt = uploads.new_job("https://www.twitch.tv/videos/2", "?")
+    async def must_not_download(*a):
+        pytest.fail("must not download while paused")
+    monkeypatch.setattr(uploads, "_download_step", must_not_download)
+    assert await uploads._link_job(cfg, "https://www.twitch.tv/videos/2", None, nxt) == []
+    assert uploads.jobs[nxt]["state"].startswith("paused") and not uploads.jobs[nxt]["done"]
