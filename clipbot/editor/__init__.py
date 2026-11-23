@@ -61,7 +61,8 @@ async def _render(clip_id: str, src: Path, streamer: str, cfg: Config) -> tuple[
     crop = streamer_cfg.facecam if streamer_cfg else None
     if crop:
         # Streamers move their cam: never put browser or gameplay where the face should be.
-        has_face = await facecam.crop_has_face(src, crop, info, start, duration)
+        has_face = await facecam.crop_has_face(src, crop, info, start, duration,
+                                               clips_dir=cfg.clips_dir, streamer=streamer)
         if has_face is not None:
             facecam.record(cfg.clips_dir, streamer, has_face)
         if has_face is False:

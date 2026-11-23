@@ -23,8 +23,11 @@ from clipbot.editor import ffmpeg
 log = logging.getLogger(__name__)
 
 MODEL = Path(__file__).parent / "models" / "face_detection_yunet_2023mar.onnx"
-SAMPLES = 5                 # frames checked per clip, spread over the clip
-MIN_SCORE = 0.6             # YuNet confidence
+SAMPLES = 8                 # frames checked per clip, spread over the clip (ads/cutaways happen)
+STRONG = 0.6                # YuNet confidence that settles it: the crop shows a face
+WEAK = 0.35                 # side profiles with a headset mic score here; so do some GTA faces, so a
+                            # weak face only counts if this crop had a strong one recently
+TRUST_HOURS = 6
 MIN_FACE_SHARE = 0.15       # face height must be >= this share of the crop height (skips tiny game faces)
 DETECT_WIDTH = 320          # crops are shrunk to this width before detecting (fast, still accurate)
 
@@ -39,8 +42,8 @@ def available() -> bool:
     return MODEL.exists()
 
 
-def _faces_in_png(png: bytes, crop_h: int) -> int:
-    """Number of real-size faces in one PNG image."""
+def _best_face(png: bytes) -> float:
+    """Highest confidence of a real-size face in one PNG image (0 if none)."""
     import cv2
     import numpy as np
 
@@ -53,12 +56,12 @@ def _faces_in_png(png: bytes, crop_h: int) -> int:
         img = cv2.resize(img, (round(w * scale), round(h * scale)))
     h, w = img.shape[:2]
     with _lock:
-        detector = cv2.FaceDetectorYN.create(str(MODEL), "", (w, h), MIN_SCORE)
+        detector = cv2.FaceDetectorYN.create(str(MODEL), "", (w, h), WEAK)
         _, faces = detector.detect(img)
     if faces is None:
-        return 0
+        return 0.0
     min_h = MIN_FACE_SHARE * h
-    return sum(1 for f in faces if f[3] >= min_h)
+    return max((float(f[14]) for f in faces if f[3] >= min_h), default=0.0)
 
 
 async def _crop_frame(src: Path, t: float, c: Crop) -> bytes:
@@ -70,21 +73,69 @@ async def _crop_frame(src: Path, t: float, c: Crop) -> bytes:
     return out
 
 
-async def crop_has_face(src: Path, crop: Crop, info: ffmpeg.VideoInfo, start: float, duration: float) -> bool | None:
-    """True = a face is in the crop, False = none in any sampled frame, None = couldn't check."""
+async def best_face_score(src: Path, crop: Crop, info: ffmpeg.VideoInfo, start: float,
+                          duration: float) -> float | None:
+    """Best face confidence in the crop over SAMPLES frames (0 = none), None = couldn't check."""
     if not available():
         return None
     c = ffmpeg.clamp_crop(crop, info.width, info.height)
+    best = 0.0
     try:
         for i in range(SAMPLES):
             t = start + duration * (i + 0.5) / SAMPLES
             png = await _crop_frame(src, t, c)
-            if png and await asyncio.to_thread(_faces_in_png, png, c.h):
-                return True
-        return False
+            if png:
+                best = max(best, await asyncio.to_thread(_best_face, png))
+            if best >= STRONG:
+                break
+        return best
     except Exception as e:
         log.warning("facecam: could not check %s (%s), using the crop as configured", src, e)
         return None
+
+
+async def crop_has_face(src: Path, crop: Crop, info: ffmpeg.VideoInfo, start: float, duration: float,
+                        *, clips_dir: str | None = None, streamer: str = "") -> bool | None:
+    """True = use the crop, False = no face (use the blurred layout), None = couldn't check.
+    With clips_dir, remembers strong faces so a weak one (head turned) still counts for a while."""
+    score = await best_face_score(src, crop, info, start, duration)
+    if score is None:
+        return None
+    key = f"{streamer}|{crop.x},{crop.y},{crop.w},{crop.h}"   # a re-measured crop starts fresh
+    if score >= STRONG:
+        if clips_dir:
+            _remember_strong(clips_dir, key)
+        return True
+    if score >= WEAK and clips_dir and _recently_strong(clips_dir, key):
+        return True
+    return False
+
+
+def _seen_file(clips_dir: str) -> Path:
+    return Path(clips_dir) / "facecam_seen.json"
+
+
+def _load(path: Path) -> dict:
+    try:
+        return json.loads(path.read_text()) if path.exists() else {}
+    except Exception:
+        return {}
+
+
+def _remember_strong(clips_dir: str, key: str) -> None:
+    path = _seen_file(clips_dir)
+    data = _load(path)
+    data[key] = datetime.now(timezone.utc).isoformat()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=1))
+
+
+def _recently_strong(clips_dir: str, key: str) -> bool:
+    seen = _load(_seen_file(clips_dir)).get(key)
+    if not seen:
+        return False
+    age = datetime.now(timezone.utc) - datetime.fromisoformat(seen)
+    return age.total_seconds() < TRUST_HOURS * 3600
 
 
 # ---------- remembering misses for the dashboard ----------

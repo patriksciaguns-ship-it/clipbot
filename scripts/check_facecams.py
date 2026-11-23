@@ -46,13 +46,14 @@ async def main() -> None:
             print(f"{s.twitch_login:16} no recent video to check")
             continue
         info = await ffmpeg.probe(src)
-        ok = await facecam.crop_has_face(src, s.facecam, info, 0, info.duration)
+        score = await facecam.best_face_score(src, s.facecam, info, 0, info.duration)
+        ok = None if score is None else score >= facecam.WEAK
         c = ffmpeg.clamp_crop(s.facecam, info.width, info.height)
         preview = out / f"{s.twitch_login}.jpg"
         await ffmpeg.run([ffmpeg.ffmpeg_bin(), "-v", "error", "-y", "-ss", f"{info.duration / 2:.1f}", "-i", str(src),
                           "-frames:v", "1", "-vf", f"drawbox={c.x}:{c.y}:{c.w}:{c.h}:color=red:t=6,scale=960:-2",
                           str(preview)])
-        verdict = {True: "OK", False: "NO FACE  <- re-measure", None: "could not check"}[ok]
+        verdict = {True: f"OK ({score:.2f})", False: "NO FACE  <- re-measure", None: "could not check"}[ok]
         print(f"{s.twitch_login:16} {verdict:24} {src.name}  preview: {preview}")
 
 
