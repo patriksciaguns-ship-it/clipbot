@@ -101,6 +101,8 @@ enable_youtube: true      # uploads to YouTube Shorts only when you tap Approve
 hook_title: true          # the title in a bold box for the first ~3 seconds
 punch_zoom: true          # quick zoom-in on the payoff moment Claude picks
 
+keep_awake: true          # the Mac doesn't fall asleep while ClipBot runs (needs power + lid open)
+
 # Each clip goes to the channel whose `streamers` list has its streamer.
 # A channel with no `streamers` list is the catch-all for everyone not listed elsewhere.
 # Log each one in once:  ./venv/bin/python -m clipbot.publisher.youtube --auth --channel <name>

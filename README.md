@@ -119,6 +119,19 @@ network you trust.
 Dashboard only (e.g. to review on a different day): `./venv/bin/python -m clipbot.publisher --host 0.0.0.0`
 Demo the dashboard with fake clips: `./venv/bin/python -m clipbot.publisher --fixtures`
 
+### Run it in the background (recommended)
+
+```bash
+scripts/service.sh install     # once: runs ClipBot as a macOS background service
+scripts/service.sh status      # running?
+scripts/service.sh restart     # after changing code or config.yaml
+scripts/service.sh stop        # stop until the next login (uninstall removes it for good)
+```
+It keeps running when VS Code or the terminal is closed, starts when you log in, and restarts itself
+after a crash. While it runs the Mac won't fall asleep (`keep_awake: true`), but it needs power
+and the lid open. Closing the lid always puts a MacBook to sleep. Don't also start
+`main.py` by hand: only one ClipBot can run at a time.
+
 ## Safety switches
 
 | Switch | Where | Default |

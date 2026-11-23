@@ -12,8 +12,10 @@ import logging
 from logging.handlers import RotatingFileHandler
 import os
 import shutil
+import signal
 import socket
 import subprocess
+import sys
 from pathlib import Path
 
 from clipbot import db, janitor, uploads
@@ -74,7 +76,8 @@ async def pipeline_worker(cfg: Config, stop: asyncio.Event) -> None:
 async def run_dashboard(cfg: Config, host: str, port: int) -> None:
     import uvicorn
 
-    server = uvicorn.Server(uvicorn.Config(create_app(cfg), host=host, port=port, log_level="info"))
+    server = uvicorn.Server(uvicorn.Config(create_app(cfg), host=host, port=port, log_level="info",
+                                          access_log=sys.stderr.isatty()))   # no per-request lines as a service
     await server.serve()
 
 
@@ -190,6 +193,10 @@ def _ffprobe() -> str:
     return os.environ.get("FFPROBE_BIN") or (str(full) if full.exists() else "ffprobe")
 
 
+def _stop_on_sigterm(signum, frame) -> None:
+    raise KeyboardInterrupt
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description="ClipBot: Twitch spikes -> vertical shorts -> review queue")
     p.add_argument("--config", default="config.yaml")
@@ -199,19 +206,26 @@ def main() -> None:
     args = p.parse_args()
 
     Path("logs").mkdir(exist_ok=True)
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
-        handlers=[logging.StreamHandler(),
-                  # 5 MB per file, 5 old files kept, then the oldest is deleted
-                  RotatingFileHandler("logs/clipbot.log", maxBytes=5_000_000, backupCount=5)],
-    )
+    # 5 MB per file, 5 old files kept, then the oldest is deleted
+    handlers = [RotatingFileHandler("logs/clipbot.log", maxBytes=5_000_000, backupCount=5)]
+    if sys.stderr.isatty():   # in a terminal also print it; as a background service only the file
+        handlers.append(logging.StreamHandler())
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
+                        handlers=handlers)
     cfg = load_config(args.config)
 
     if args.dry_run:
         raise SystemExit(0 if asyncio.run(run_dry(cfg)) else 1)
 
     lock = single_instance_lock()
+    # macOS stops a background service with SIGTERM: shut down cleanly, exactly like Ctrl+C
+    # (stops the stream recorders too, instead of leaving ffmpeg running).
+    signal.signal(signal.SIGTERM, _stop_on_sigterm)
+    if cfg.keep_awake and shutil.which("caffeinate"):
+        # Keep the Mac from sleeping while ClipBot runs (lid closed still sleeps). -w: caffeinate
+        # ends by itself when this process does, even after a crash.
+        subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())])
+        log.info("keeping the Mac awake while ClipBot runs (keep_awake in config.yaml)")
     db.init_db(cfg.db_path)
     cfg.raw_dir.mkdir(parents=True, exist_ok=True)
     cfg.edited_dir.mkdir(parents=True, exist_ok=True)

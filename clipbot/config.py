@@ -83,6 +83,7 @@ class Config:
     writer_model: str = "claude-sonnet-5-5"
     enable_youtube: bool = True
     hook_title: bool = True                     # show the title big for the first ~3s of each clip
+    keep_awake: bool = True                     # stop the Mac sleeping while ClipBot runs
     punch_zoom: bool = True                     # quick zoom-in on the moment Claude marks as the payoff
     enable_tiktok: bool = False
     enable_instagram: bool = False
