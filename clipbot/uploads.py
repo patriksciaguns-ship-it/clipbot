@@ -120,10 +120,10 @@ def resume(cfg: Config) -> int:
         if job.get("done"):
             continue
         redo = job.get("redo") or {}
-        if redo.get("link"):
+        if redo.get("file") and redo.get("streamer") and Path(redo["file"]).exists():
+            start(cfg, Path(redo["file"]), redo["streamer"], job_id, link=redo.get("link"))
+        elif redo.get("link"):
             start_link(cfg, redo["link"], redo.get("streamer"), job_id)
-        elif redo.get("file") and Path(redo["file"]).exists():
-            start(cfg, Path(redo["file"]), redo["streamer"], job_id)
         else:
             job.update(state="failed: ClipBot restarted and the video is gone, add it again", done=True)
             continue
@@ -135,9 +135,10 @@ def resume(cfg: Config) -> int:
     return restarted
 
 
-def start(cfg: Config, video: Path, streamer: str, job_id: str) -> None:
-    """Process an upload in the background (needs a running event loop)."""
-    _remember(job_id, file=str(video), streamer=streamer)
+def start(cfg: Config, video: Path, streamer: str, job_id: str, link: str | None = None) -> None:
+    """Process an upload in the background (needs a running event loop).
+    `link` = where it was downloaded from, so a restart can fetch it again if the file is gone."""
+    _remember(job_id, file=str(video), streamer=streamer, **({"link": link} if link else {}))
     _spawn(_file_job(cfg, video, streamer, job_id), job_id)
 
 
@@ -145,6 +146,13 @@ def start_link(cfg: Config, url: str, streamer: str | None, job_id: str) -> None
     """Download a VOD link, then process it like an upload (in the background)."""
     _remember(job_id, link=url, streamer=streamer)
     _spawn(_link_job(cfg, url, streamer, job_id), job_id)
+
+
+def _keep_for_resume(job_id: str, video: Path, streamer: str) -> None:
+    """Paused for credits: keep the downloaded video so the restart doesn't download it again."""
+    redo = dict(jobs.get(job_id, {}).get("redo") or {})
+    _remember(job_id, **{**redo, "file": str(video), "streamer": streamer})
+    _set(job_id, PAUSED_STATE)
 
 
 def _remember(job_id: str, **redo) -> None:
@@ -172,8 +180,7 @@ async def _watch(cfg: Config, video: Path, streamer: str, job_id: str) -> list[s
         _set(job_id, "downloaded, waiting its turn to be watched")
     async with _watching:
         if paused:
-            video.unlink(missing_ok=True)
-            _set(job_id, PAUSED_STATE)
+            _keep_for_resume(job_id, video, streamer)
             return []
         return await process_upload(cfg, video, streamer, job_id)
 
@@ -463,6 +470,7 @@ async def process_link(cfg: Config, url: str, streamer: str | None, job_id: str)
 async def process_upload(cfg: Config, video: Path, streamer: str, job_id: str) -> list[str]:
     """Turn an uploaded video into DOWNLOADED clips. Returns the new clip ids. Never raises."""
     name = jobs.get(job_id, {}).get("name", video.name)
+    keep_video = False
     try:
         info = await ffmpeg.probe(video)
         if info.duration <= SHORT_VIDEO:
@@ -483,14 +491,16 @@ async def process_upload(cfg: Config, video: Path, streamer: str, job_id: str) -
         global paused
         paused = str(e)
         log.error("upload %s: Claude is out of credits, pausing all video jobs until a restart: %s", job_id, e)
-        _set(job_id, PAUSED_STATE)              # not done: resume() picks it up after the restart
+        keep_video = True                       # not done: resume() watches it again after the restart
+        _keep_for_resume(job_id, video, streamer)
         return []
     except Exception as e:
         log.exception("upload %s (%s) failed", job_id, name)
         _set(job_id, f"failed: {e}", done=True)
         return []
     finally:
-        video.unlink(missing_ok=True)           # the clips are cut out; the big upload isn't needed
+        if not keep_video:
+            video.unlink(missing_ok=True)       # the clips are cut out; the big upload isn't needed
 
 
 # ---------- finding moments ----------

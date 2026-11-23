@@ -116,3 +116,41 @@ async def test_twitch_not_authorized_starts_recording(cfg, monkeypatch):
     await detector.handle_trigger(cfg, FakeHelix(create_error=err), trigger())
     assert started == ["allowed_streamer"]
     assert len(db.get_by_status(cfg.db_path, ClipStatus.FAILED)) == 1
+
+
+async def test_reconnecting_recorder_never_falls_back_to_twitch(cfg, monkeypatch):
+    class Reconnecting(FakeRecorder):
+        def is_recording(self):
+            return False
+    helix = FakeHelix()
+    monkeypatch.setitem(detector._recorders, "allowed_streamer", (Reconnecting(), None))
+    await detector.handle_trigger(cfg, helix, trigger())
+    assert helix.created == 0
+    [clip] = db.get_by_status(cfg.db_path, ClipStatus.FAILED)
+    assert "reconnecting" in clip.reason
+
+
+async def test_blocked_channel_is_remembered_across_restarts(cfg, monkeypatch):
+    monkeypatch.setattr(detector, "start_recorder", lambda c, ch: None)
+    err = HelixError('POST /clips failed: 403 {"message":"User not authorized to create clips."}')
+    await detector.handle_trigger(cfg, FakeHelix(create_error=err), trigger())
+    await detector.handle_trigger(cfg, FakeHelix(create_error=err), trigger())
+    assert detector.blocked_channels(cfg) == {"allowed_streamer"}
+    assert detector._blocked_file(cfg).read_text() == "allowed_streamer\n"
+
+
+async def test_frozen_ffmpeg_is_killed(tmp_path, monkeypatch):
+    """ffmpeg that stays alive but writes nothing must be restarted, not left hanging forever."""
+    monkeypatch.setattr(recorder, "STALL_SECONDS", 0.3)
+    monkeypatch.setattr(recorder, "STALL_CHECK_SECONDS", 0.1)
+    monkeypatch.setattr(recorder, "_bin", lambda name: "sleep")
+    rec = StreamRecorder("chan", tmp_path)
+    real_exec = recorder.asyncio.create_subprocess_exec
+
+    async def fake_exec(*args, **kw):          # "ffmpeg" = `sleep 30`: alive, writes nothing
+        return await real_exec("sleep", "30", stdout=kw.get("stdout"), stderr=kw.get("stderr"))
+    monkeypatch.setattr(recorder.asyncio, "create_subprocess_exec", fake_exec)
+    started = time.time()
+    await rec._record("http://example.invalid/stream.m3u8")
+    assert time.time() - started < 5
+    assert rec._proc is None

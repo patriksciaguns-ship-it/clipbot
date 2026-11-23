@@ -460,6 +460,8 @@ async def test_out_of_credits_pauses_the_queue_instead_of_wasting_streams(cfg, t
     assert len(calls) == 1                                   # stopped at the first refusal
     assert uploads.jobs[job]["state"].startswith("paused") and not uploads.jobs[job]["done"]
     assert uploads.paused
+    assert video.exists()                                    # kept: no re-download after the restart
+    assert uploads.jobs[job]["redo"]["file"] == str(video)
 
     nxt = uploads.new_job("https://www.twitch.tv/videos/2", "?")
     async def must_not_download(*a):
@@ -467,3 +469,23 @@ async def test_out_of_credits_pauses_the_queue_instead_of_wasting_streams(cfg, t
     monkeypatch.setattr(uploads, "_download_step", must_not_download)
     assert await uploads._link_job(cfg, "https://www.twitch.tv/videos/2", None, nxt) == []
     assert uploads.jobs[nxt]["state"].startswith("paused") and not uploads.jobs[nxt]["done"]
+
+
+async def test_resume_watches_a_kept_download_instead_of_downloading_again(cfg, tmp_path, monkeypatch):
+    import json
+    video = tmp_path / "kept.mp4"
+    video.write_bytes(b"mp4")
+    queue = Path(cfg.clips_dir) / "uploads" / "queue.json"
+    queue.parent.mkdir(parents=True, exist_ok=True)
+    queue.write_text(json.dumps({"j1": {"name": "vod", "state": uploads.PAUSED_STATE, "done": False,
+        "redo": {"link": "https://www.twitch.tv/videos/1", "file": str(video), "streamer": "allowed_streamer"}}}))
+    started, linked = [], []
+    monkeypatch.setattr(uploads, "_spawn", lambda coro, job_id: (coro.close(), started.append(job_id)))
+    monkeypatch.setattr(uploads, "start_link", lambda *a: linked.append(a))
+    try:
+        assert uploads.resume(cfg) == 1
+        assert started == ["j1"] and linked == []
+        assert uploads.jobs["j1"]["redo"]["link"] == "https://www.twitch.tv/videos/1"   # fallback kept
+    finally:
+        uploads._queue_file = None
+        uploads.jobs.pop("j1", None)

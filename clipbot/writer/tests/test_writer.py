@@ -130,6 +130,24 @@ async def test_title_too_long_triggers_retry(cfg, make_clip, fake):
     assert "title is 61 characters" in client.calls[1]["messages"][-1]["content"]
 
 
+async def test_title_still_too_long_on_retry_is_trimmed(cfg, make_clip, fake):
+    long_title = "He thought nobody was watching and then the whole chat saw it happen"
+    client = fake(reply(title=long_title), reply(title=long_title))
+    clip_id = make_clip()
+    assert await writer.write_clip(clip_id, cfg) == ClipStatus.WRITTEN
+    assert len(client.calls) == 2
+    title = db.get_clip(cfg.db_path, clip_id).title
+    assert len(title) <= 60 and long_title.startswith(title) and not title.endswith(" ")
+
+
+def test_shorten_title_cuts_at_word_break():
+    from clipbot.writer.parse import shorten_title
+    assert shorten_title("short one") == "short one"
+    assert shorten_title("word " * 20) == ("word " * 12).strip()
+    assert shorten_title("x" * 70) == "x" * 60
+    assert shorten_title("a" * 55 + " -- tail end") == "a" * 55
+
+
 async def test_missing_api_key_fails_without_client(cfg, make_clip, monkeypatch):
     def boom(**kw):
         raise AssertionError("client must not be created")

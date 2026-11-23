@@ -28,6 +28,8 @@ MAX_HEIGHT = 720                   # 720p keeps bandwidth ~3 Mbps per channel
 OFFLINE_RETRY_SECONDS = 120        # how often to check if an offline channel went live
 RESTART_DELAY_SECONDS = 5          # ffmpeg exits when the stream URL expires; reconnect quickly
 FRESH_SECONDS = 15                 # newest segment older than this = not actually recording
+STALL_SECONDS = 30                 # ffmpeg alive but no new video this long = frozen, restart it
+STALL_CHECK_SECONDS = 5
 
 
 def _bin(name: str) -> str:
@@ -91,7 +93,21 @@ class StreamRecorder:
             str(self.dir / "seg%d.ts"),
             stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
         log.info("recorder %s: recording", self.channel)
-        _, err = await self._proc.communicate()
+        # A stalled stream (Wi-Fi drop, Twitch hiccup) can leave ffmpeg running forever without
+        # writing anything. Watch the buffer and kill ffmpeg when it freezes so run() reconnects.
+        started = time.time()
+        finished = asyncio.ensure_future(self._proc.communicate())
+        try:
+            while not finished.done():
+                await asyncio.wait({finished}, timeout=STALL_CHECK_SECONDS)
+                if not finished.done() and self._stalled_since(started) > STALL_SECONDS:
+                    log.warning("recorder %s: no new video for %ds, restarting ffmpeg",
+                                self.channel, STALL_SECONDS)
+                    self._proc.kill()
+            _, err = await finished
+        finally:
+            if not finished.done():
+                finished.cancel()
         code, self._proc = self._proc.returncode, None
         log.info("recorder %s: ffmpeg stopped (exit %s) %s", self.channel, code,
                  err.decode(errors="replace").strip()[-200:])
@@ -107,6 +123,12 @@ class StreamRecorder:
     def segments(self) -> list[Path]:
         """Buffer segments, oldest first."""
         return sorted(self.dir.glob("seg*.ts"), key=lambda p: p.stat().st_mtime)
+
+    def _stalled_since(self, started: float) -> float:
+        """Seconds since ffmpeg last wrote video (counting from `started` if it hasn't yet)."""
+        segs = self.segments()
+        last = max(started, segs[-1].stat().st_mtime) if segs else started
+        return time.time() - last
 
     def is_recording(self) -> bool:
         segs = self.segments()

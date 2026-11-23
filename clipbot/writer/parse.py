@@ -73,12 +73,24 @@ def validate(data: dict, streamer: str) -> list[str]:
     return errors
 
 
-def parse_reply(text: str, streamer: str) -> tuple[dict | None, list[str]]:
-    """Extract + validate. Returns (clean_data, []) on success or (None, errors) on failure."""
+def shorten_title(title: str, limit: int = MAX_TITLE_LEN) -> str:
+    """Cut a title to `limit` characters at a word break, dropping dangling punctuation."""
+    title = " ".join(title.split())
+    if len(title) <= limit:
+        return title
+    cut = title[:limit + 1].rsplit(" ", 1)[0] if " " in title[:limit + 1] else title[:limit]
+    return cut[:limit].rstrip(" ,;:-–—&|/")
+
+
+def parse_reply(text: str, streamer: str, *, trim_title: bool = False) -> tuple[dict | None, list[str]]:
+    """Extract + validate. Returns (clean_data, []) on success or (None, errors) on failure.
+    trim_title=True shortens an over-long title instead of rejecting it (used on the last attempt)."""
     try:
         data = extract_json(text)
     except ValueError as e:
         return None, [str(e)]
+    if trim_title and isinstance(data.get("title"), str):
+        data["title"] = shorten_title(data["title"])
     errors = validate(data, streamer)
     if errors:
         return None, errors

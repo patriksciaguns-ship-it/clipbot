@@ -93,7 +93,8 @@ async def _get_valid_result(clip: Clip, ask, frames: list[tuple[float, str]] | N
     errors: list[str] = []
     for attempt in (1, 2):
         reply = await ask(messages)
-        result, errors = parse_reply(reply, clip.streamer)
+        # Last try: a title a few characters too long is trimmed rather than losing the clip.
+        result, errors = parse_reply(reply, clip.streamer, trim_title=attempt == 2)
         if result is not None:
             return result
         log.warning("writer: clip %s attempt %d invalid reply: %s", clip.id, attempt, "; ".join(errors))

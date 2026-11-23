@@ -132,6 +132,24 @@ async def _save_replay_clip(cfg: Config, trig: Trigger, video: Path | None) -> N
 _recorders: dict[str, tuple[StreamRecorder, asyncio.Task]] = {}
 
 
+def _blocked_file(cfg: Config) -> Path:
+    return Path(cfg.clips_dir) / "rec" / "blocked.txt"
+
+
+def blocked_channels(cfg: Config) -> set[str]:
+    """Channels Twitch refused to clip for us before (remembered across restarts)."""
+    path = _blocked_file(cfg)
+    return set(path.read_text().split()) if path.exists() else set()
+
+
+def remember_blocked(cfg: Config, channel: str) -> None:
+    if channel not in blocked_channels(cfg):
+        path = _blocked_file(cfg)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a") as f:
+            f.write(channel + "\n")
+
+
 def start_recorder(cfg: Config, channel: str) -> StreamRecorder:
     """Start recording a channel's stream (no-op if already recording). Needs a running event loop."""
     if channel not in _recorders:
@@ -154,8 +172,9 @@ async def _run_live(cfg: Config, stop: asyncio.Event | None) -> None:
         log.warning("no streamers with permission: true in config, detector has nothing to do")
         return
     helix = Helix(cfg.secrets, env_file=".env" if Path(".env").exists() else None)
+    blocked = blocked_channels(cfg)
     for s in cfg.streamers:
-        if s.permission is True and s.record:
+        if s.permission is True and (s.record or s.twitch_login in blocked):
             start_recorder(cfg, s.twitch_login)
     watcher = asyncio.create_task(_watch_chat(cfg, helix, channels))
     resumer = asyncio.create_task(resume_unfinished(cfg, helix))
@@ -232,8 +251,13 @@ async def handle_trigger(cfg: Config, helix: Helix, trig: Trigger) -> None:
         return
 
     entry = _recorders.get(trig.channel)
-    if entry and entry[0].is_recording():
-        await _cut_from_recording(cfg, entry[0], clip.id)
+    if entry:
+        # Twitch refuses to clip this channel, so asking it again only wastes the moment.
+        if entry[0].is_recording():
+            await _cut_from_recording(cfg, entry[0], clip.id)
+        else:
+            log.warning("missed a %s spike: its recording is reconnecting", trig.channel)
+            _fail(cfg, clip.id, "recorder not running (stream reconnecting), moment missed")
         return
 
     try:
@@ -245,8 +269,8 @@ async def handle_trigger(cfg: Config, helix: Helix, trig: Trigger) -> None:
         _fail(cfg, clip.id, f"{type(e).__name__}: {e}")
         if "not authorized to create clips" in str(e):
             log.warning("Twitch blocks clipping on %s for our account: recording the stream ourselves "
-                        "from now on (add `record: true` for %s in config.yaml to start at launch)",
-                        trig.channel, trig.channel)
+                        "from now on (remembered in %s)", trig.channel, _blocked_file(cfg))
+            remember_blocked(cfg, trig.channel)
             start_recorder(cfg, trig.channel)
         return
     await _download_twitch_clip(cfg, helix, clip.id, twitch_id)
