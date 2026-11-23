@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import html
 import logging
+from collections import Counter
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
 
@@ -16,7 +18,7 @@ from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from clipbot import db, uploads
 from clipbot.config import Config
 from clipbot.models import Clip, ClipStatus
-from clipbot.publisher import safety
+from clipbot.publisher import analytics, safety
 from clipbot.publisher.posting import Uploader, publish
 
 log = logging.getLogger(__name__)
@@ -24,6 +26,7 @@ log = logging.getLogger(__name__)
 TITLE_MAX = 60
 CAPTION_MAX = 2000
 RECENT_LIMIT = 10
+NEAR_MISS_DAYS = 3        # the janitor deletes a rejected clip's video after 3 days
 # Clips the Approve button works on. APPROVED/FAILED = "retry publishing".
 APPROVABLE = {ClipStatus.PENDING_REVIEW, ClipStatus.APPROVED, ClipStatus.FAILED}
 
@@ -45,7 +48,8 @@ def create_app(cfg: Config, *, uploaders: dict[str, Uploader] | None = None) -> 
 
     def back(msg: str, view: str = "") -> RedirectResponse:
         """Go back to the page the button was on: a channel page or the All page."""
-        page = "/make" if view == MAKE else f"/c/{quote(view)}" if view and cfg.channel(view) else "/"
+        page = ("/make" if view == MAKE else "/near" if view == NEAR
+                else f"/c/{quote(view)}" if view and cfg.channel(view) else "/")
         return RedirectResponse(f"{page}?msg={quote(msg)}", status_code=303)
 
     def save_edits(clip_id: str, title: str | None, caption: str | None) -> None:
@@ -174,6 +178,44 @@ def create_app(cfg: Config, *, uploaders: dict[str, Uploader] | None = None) -> 
             msg += f" Skipped {len(skipped)}: " + "; ".join(skipped)
         return back(msg, view)
 
+    @app.get("/near", response_class=HTMLResponse)
+    def near_page(msg: str = ""):
+        return render_near_page(cfg, msg)
+
+    @app.post("/clips/{clip_id}/rescue")
+    def rescue(clip_id: str, title: str = Form(None), caption: str = Form(None)):
+        """A near miss you like: move it into the normal review queue."""
+        clip = get_or_404(clip_id)
+        if clip.status != ClipStatus.REJECTED:
+            raise HTTPException(409, f"Clip is '{clip.status.value}', only near misses can be rescued")
+        if not safety.has_permission(clip, cfg):
+            raise HTTPException(400, f"No permission to post clips from '{clip.streamer}'")
+        save_edits(clip_id, title, caption)
+        db.log_feedback(cfg.db_path, clip_id, "rescued")
+        db.update_status(cfg.db_path, clip_id, ClipStatus.PENDING_REVIEW)
+        return back("Moved to the review queue: approve it there to post it", NEAR)
+
+    @app.get("/report", response_class=HTMLResponse)
+    def report_page(hours: int = 12):
+        return render_report_page(cfg, max(1, min(hours, 24 * 14)))
+
+    @app.get("/analytics", response_class=HTMLResponse)
+    async def analytics_page(msg: str = "", refresh: int = 0):
+        posted = db.get_by_status(cfg.db_path, ClipStatus.POSTED)
+        stats = await analytics.channel_stats(cfg, posted, refresh=bool(refresh))
+        return render_analytics_page(cfg, stats, msg)
+
+    @app.post("/analytics/login/{channel}")
+    def analytics_login(channel: str):
+        ch = cfg.channel(channel)
+        if ch is None:
+            raise HTTPException(404, f"no channel '{channel}' in config.yaml")
+        started = analytics.start_login(ch)
+        msg = ("A Google login opened in this Mac's browser: pick the account AND the channel "
+               f"'{ch.label}' posts to, allow access, then come back and reload." if started
+               else "A login for this channel is already open in the browser.")
+        return RedirectResponse(f"/analytics?msg={quote(msg)}", status_code=303)
+
     @app.post("/clips/{clip_id}/reject")
     def reject(clip_id: str, note: str = Form(None), view: str = Form("")):
         clip = get_or_404(clip_id)
@@ -242,9 +284,13 @@ def _tabs(cfg: Config, view: str | None, all_pending: list[Clip]) -> str:
             n = sum(1 for c in all_pending if _route(c, cfg) == ch.name)
             on = " on" if view == ch.name else ""
             tabs.append(f'<a class="tab{on}" href="/c/{esc(ch.name)}">{esc(ch.label)} ({n})</a>')
+    near = len(_near_misses(cfg))
+    tabs.append(f'<a class="tab{" on" if view == NEAR else ""}" href="/near">Near misses ({near})</a>')
     busy = sum(1 for j in uploads.jobs.values() if not j["done"])
     tabs.append(f'<a class="tab{" on" if view == MAKE else ""}" href="/make">'
                 f'Make clips{f" ({busy})" if busy else ""}</a>')
+    tabs.append(f'<a class="tab{" on" if view == REPORT else ""}" href="/report">Report</a>')
+    tabs.append(f'<a class="tab{" on" if view == STATS else ""}" href="/analytics">Analytics</a>')
     return f'<nav class="tabs">{"".join(tabs)}</nav>'
 
 
@@ -277,6 +323,189 @@ def _banners(cfg: Config, msg: str, view: str | None = None) -> str:
 
 
 MAKE = "make"   # the `view` value of the Make clips page
+NEAR = "near"
+REPORT = "report"
+STATS = "analytics"
+
+
+def _near_misses(cfg: Config) -> list[Clip]:
+    t = cfg.thresholds
+    if t.near_miss_min >= t.min_virality:
+        return []
+    since = datetime.now(timezone.utc) - timedelta(days=NEAR_MISS_DAYS)
+    return db.get_near_misses(cfg.db_path, t.near_miss_min, t.min_virality, since)
+
+
+def render_near_page(cfg: Config, msg: str = "") -> str:
+    """Clips that scored just under the bar: watch them and rescue the good ones."""
+    all_pending = db.get_by_status(cfg.db_path, ClipStatus.PENDING_REVIEW)
+    clips = _near_misses(cfg)
+    t = cfg.thresholds
+    parts = [_tabs(cfg, NEAR, all_pending)]
+    if msg:
+        parts.append(f'<div class="banner info">{esc(msg)}</div>')
+    parts.append(f'<p class="muted">Claude scored these {t.near_miss_min:g}-{t.min_virality - 0.1:g}, just under '
+                 f'your {t.min_virality:g}+ bar (no spoilers, last {NEAR_MISS_DAYS} days). <b>Rescue</b> moves a '
+                 f'clip into the review queue. <b>Not good</b> hides it. Both teach ClipBot your taste.</p>')
+    parts.append(f"<h2>Near misses ({len(clips)})</h2>")
+    parts += [_near_card(c, cfg) for c in clips] or ['<p class="muted">None right now.</p>']
+    return PAGE.replace("{{HEADING}}", "Near misses").replace("{{BODY}}", "\n".join(parts))
+
+
+def _near_card(clip: Clip, cfg: Config) -> str:
+    cid = esc(clip.id)
+    title = (clip.title or "")[:TITLE_MAX]
+    allowed = safety.has_permission(clip, cfg)
+    return f"""
+<article class="card" id="clip-{cid}">
+  <video controls playsinline preload="none" src="/media/{cid}"></video>
+  <div class="meta">
+    <span class="streamer">{esc(clip.streamer)}{_channel_label(clip, cfg)}</span>
+    <span class="score near">{clip.virality_score:.1f}</span>
+  </div>
+  <p class="reason">{esc(clip.reason)}</p>
+  <form method="post">
+    <input type="hidden" name="view" value="{NEAR}">
+    <label>Title <span class="counter">{len(title)}/{TITLE_MAX}</span>
+      <input name="title" maxlength="{TITLE_MAX}" value="{esc(title)}" class="title-input">
+    </label>
+    <input type="hidden" name="caption" value="{esc(clip.caption)}">
+    <div class="row">
+      <button class="btn approve" formaction="/clips/{cid}/rescue" {"" if allowed else "disabled"}>Rescue</button>
+      <button class="btn reject" formaction="/clips/{cid}/reject">Not good</button>
+    </div>
+    <input name="note" placeholder="Why not? (optional, ClipBot learns from it)" class="note">
+  </form>
+</article>"""
+
+
+def _since_label(hours: int) -> str:
+    return f"last {hours} hours" if hours < 48 else f"last {hours // 24} days"
+
+
+def render_report_page(cfg: Config, hours: int = 12) -> str:
+    """What ClipBot did recently: clips made, how they scored, best per streamer, what broke."""
+    all_pending = db.get_by_status(cfg.db_path, ClipStatus.PENDING_REVIEW)
+    since = datetime.now(timezone.utc) - timedelta(hours=hours)
+    clips = db.get_created_since(cfg.db_path, since)
+    t = cfg.thresholds
+    scored = [c for c in clips if c.virality_score is not None]
+    spoilers = [c for c in clips if (c.reason or "").startswith("spoiler:")]
+    passed = [c for c in scored if c not in spoilers and c.virality_score >= t.min_virality]
+    near = [c for c in scored if c not in spoilers and t.near_miss_min <= c.virality_score < t.min_virality]
+    failed = [c for c in clips if c.status == ClipStatus.FAILED]
+    live = [c for c in clips if not (c.source_url or "").startswith("upload://")]
+
+    parts = [_tabs(cfg, REPORT, all_pending)]
+    choices = " · ".join(f'<a href="/report?hours={h}">{_since_label(h)}</a>' for h in (12, 24, 72, 168))
+    parts.append(f'<p class="muted">{choices}</p>')
+    parts.append(f"<h2>{esc(_since_label(hours).capitalize())}</h2>")
+    tiles = [(len(clips), "clips made", f"{len(live)} live, {len(clips) - len(live)} from links"),
+             (len(passed), f"scored {t.min_virality:g}+", "went to your review queue"),
+             (len(near), "near misses", f"{t.near_miss_min:g}-{t.min_virality - 0.1:g}, on the Near misses tab"),
+             (len(spoilers), "spoilers", "story scenes, never posted"),
+             (len(failed), "failed", "see below")]
+    parts.append('<div class="tiles">' + "".join(
+        f'<div class="tile"><b>{n}</b><span>{esc(label)}</span><small>{esc(sub)}</small></div>'
+        for n, label, sub in tiles) + "</div>")
+
+    if scored:
+        buckets = Counter(min(int(c.virality_score), 9) for c in scored if c not in spoilers)
+        top = max(buckets.values()) if buckets else 1
+        rows = "".join(
+            f'<div class="bar"><span>{b}{"+" if b == 9 else ""}</span>'
+            f'<i style="width:{100 * buckets.get(b, 0) / top:.0f}%" class="{"hit" if b >= t.min_virality else ""}"></i>'
+            f'<em>{buckets.get(b, 0)}</em></div>'
+            for b in range(1, 10))
+        parts.append(f"<h2>Scores (not counting spoilers)</h2><div class=\"card\">{rows}</div>")
+
+        best: dict[str, Clip] = {}
+        for c in scored:
+            if c not in spoilers and (c.streamer not in best or c.virality_score > best[c.streamer].virality_score):
+                best[c.streamer] = c
+        per = Counter(c.streamer for c in clips)
+        parts.append("<h2>Best clip per streamer</h2>")
+        for streamer, c in sorted(best.items(), key=lambda kv: -kv[1].virality_score):
+            parts.append(f"""
+<div class="mini">
+  <div class="job"><b>{esc(c.title)}</b><br><span class="muted">{esc(streamer)} · {per[streamer]} clip{"s" if per[streamer] != 1 else ""}</span></div>
+  <span class="score{" near" if c.virality_score < t.min_virality else ""}">{c.virality_score:.1f}</span>
+</div>""")
+
+    if failed:
+        reasons = Counter(_failure_kind(c.reason) for c in failed)
+        parts.append("<h2>What went wrong</h2>")
+        parts += [f'<div class="mini"><div class="job">{esc(r)}</div><span class="status failed">{n}x</span></div>'
+                  for r, n in reasons.most_common()]
+    if not clips:
+        parts.append('<p class="muted">No clips in this time. Is ClipBot running and the Mac awake?</p>')
+    return PAGE.replace("{{HEADING}}", "Report").replace("{{BODY}}", "\n".join(parts))
+
+
+def _failure_kind(reason: str | None) -> str:
+    """Group failure reasons into a few readable kinds."""
+    r = reason or "unknown"
+    rules = [("credit balance", "Claude was out of credits"), ("403", "Twitch refused to clip (blocked channel)"),
+             ("reconnecting", "Stream recording was reconnecting"), ("invalid reply", "Claude's reply was invalid"),
+             ("Claude API", "Claude API error"), ("DownloadError", "Download failed"),
+             ("Timeout", "Network timeout"), ("ReadError", "Network dropped")]
+    return next((label for key, label in rules if key in r), r[:80])
+
+
+def _num(n: int | None) -> str:
+    if n is None:
+        return "hidden"
+    return f"{n / 1e6:.1f}M" if n >= 1e6 else f"{n / 1e3:.1f}K" if n >= 1e4 else f"{n:,}"
+
+
+def render_analytics_page(cfg: Config, stats: list, msg: str = "") -> str:
+    all_pending = db.get_by_status(cfg.db_path, ClipStatus.PENDING_REVIEW)
+    parts = [_tabs(cfg, STATS, all_pending)]
+    if msg:
+        parts.append(f'<div class="banner info">{esc(msg)}</div>')
+    parts.append('<p class="muted">Straight from YouTube, refreshed every 10 minutes. '
+                 '<a href="/analytics?refresh=1">Refresh now</a></p>')
+    for st in stats:
+        ch = st.channel
+        parts.append(f"<h2>{esc(ch.label)}</h2>")
+        if not st.ok:
+            state = analytics.login_state.get(ch.name, "")
+            button = (f'<form method="post" action="/analytics/login/{esc(ch.name)}">'
+                      f'<button class="btn small">Log in to show stats</button></form>') if st.needs_login else ""
+            parts.append(f'<div class="card"><p class="muted">No stats: {esc(st.problem)}.'
+                         f'{" Logging in again once fixes it (uploading keeps working)." if st.needs_login else ""}'
+                         f'</p>{button}{f"<p class=muted>Login: {esc(state)}</p>" if state else ""}</div>')
+            continue
+        vids = st.videos
+        week = [v for v in vids if v.published >= (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()]
+        tiles = [(_num(st.subscribers), "subscribers", st.title),
+                 (_num(st.total_views), "total views", f"{st.video_count} videos"),
+                 (_num(sum(v.views for v in week)), "views, last 7 days", f"on {len(week)} new videos"),
+                 (_num(sum(v.likes for v in vids)), "likes", f"newest {len(vids)} videos")]
+        parts.append('<div class="tiles">' + "".join(
+            f'<div class="tile"><b>{esc(n)}</b><span>{esc(label)}</span><small>{esc(sub)}</small></div>'
+            for n, label, sub in tiles) + "</div>")
+        for v in sorted(vids, key=lambda v: -v.views)[:25]:
+            who = " · ".join(x for x in [v.streamer, f"score {v.score:g}" if v.score is not None else "",
+                                         v.published[:10], v.privacy if v.privacy != "public" else ""] if x)
+            parts.append(f"""
+<div class="mini">
+  <div class="job"><a href="{esc(v.url)}" target="_blank" rel="noopener"><b>{esc(v.title)}</b></a><br>
+    <span class="muted">{esc(who)}</span></div>
+  <span class="views">{esc(_num(v.views))} views<br><small>{v.likes} likes · {v.comments} comments</small></span>
+</div>""")
+        if not vids:
+            parts.append('<p class="muted">No videos on this channel yet.</p>')
+    scored = [v for st in stats if st.ok for v in st.videos if v.score is not None]
+    if len(scored) >= 4:
+        by_score: dict[float, list[int]] = {}
+        for v in scored:
+            by_score.setdefault(v.score, []).append(v.views)
+        parts.append("<h2>Does Claude's score predict views?</h2>")
+        parts += [f'<div class="mini"><div>Score {s:g}: {len(vs)} videos</div>'
+                  f'<span class="views">avg {_num(round(sum(vs) / len(vs)))} views</span></div>'
+                  for s, vs in sorted(by_score.items())]
+    return PAGE.replace("{{HEADING}}", "Analytics").replace("{{BODY}}", "\n".join(parts))
 
 
 def render_make_page(cfg: Config, msg: str = "") -> str:
@@ -493,6 +722,18 @@ PAGE = """<!doctype html>
   .tab { flex:0 0 auto; padding:10px 14px; border-radius:12px; background:var(--card);
          border:1px solid var(--line); color:var(--text); text-decoration:none; font-weight:600; }
   .tab.on { background:var(--blue); border-color:var(--blue); }
+  .score.near { background:#3a3f4f; color:var(--text); }
+  a { color:var(--blue); }
+  .tiles { display:grid; grid-template-columns:repeat(auto-fill, minmax(150px, 1fr)); gap:10px; }
+  .tile { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:12px;
+          display:flex; flex-direction:column; gap:2px; }
+  .tile b { font-size:26px; }
+  .tile small, .views small { color:var(--muted); font-size:12px; }
+  .bar { display:grid; grid-template-columns:28px 1fr 36px; align-items:center; gap:8px; margin:4px 0; }
+  .bar i { display:block; height:14px; min-width:2px; border-radius:6px; background:#3a3f4f; }
+  .bar i.hit { background:var(--green); }
+  .bar em { font-style:normal; color:var(--muted); font-size:13px; text-align:right; }
+  .views { text-align:right; white-space:nowrap; font-weight:700; }
 </style>
 </head>
 <body>

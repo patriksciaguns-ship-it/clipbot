@@ -31,6 +31,8 @@ class Thresholds:
     spike_zscore: float = 3.0         # msgs/10s must be this many std-devs above the 5-min baseline
     cooldown_seconds: int = 120       # per channel, after a trigger
     min_virality: float = 6.0         # writer auto-rejects below this
+    near_miss_min: float = 6.0        # min_virality > score >= this: rejected, but trimmed and kept
+                                      # on the dashboard's Near misses tab so you can rescue it
     window_seconds: int = 10
     baseline_seconds: int = 300
     min_unique_chatters: int = 8      # in the spike window (stops one spammer triggering)

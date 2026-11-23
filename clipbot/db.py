@@ -89,7 +89,7 @@ def _to_db(name: str, value):
 
 
 def _from_row(row: sqlite3.Row) -> Clip:
-    data = dict(row)
+    data = {k: row[k] for k in row.keys() if k in Clip.__dataclass_fields__}
     for k in _JSON_FIELDS:
         data[k] = json.loads(data[k]) if data[k] else ([] if k != "platform_urls" else {})
     for k in _DATE_FIELDS:
@@ -207,3 +207,44 @@ def log_feedback(db_path: str | Path, clip_id: str, decision: str, value: float 
             "INSERT INTO feedback (clip_id, decision, value, note, created_at) VALUES (?, ?, ?, ?, ?)",
             (clip_id, decision, value, note, datetime.now(timezone.utc).isoformat()),
         )
+
+
+def get_near_misses(db_path: str | Path, low: float, high: float, since: datetime) -> list[Clip]:
+    """Clips the writer rejected only for scoring a bit under the bar (low <= score < high):
+    not spoilers, not already rejected by you, video still on disk. Best first."""
+    with connect(db_path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM clips WHERE status = ? AND virality_score >= ? AND virality_score < ? "
+            "AND created_at >= ? AND edited_path IS NOT NULL AND COALESCE(reason, '') NOT LIKE 'spoiler:%' "
+            "AND id NOT IN (SELECT clip_id FROM feedback WHERE decision IN ('rejected', 'rescued')) "
+            "ORDER BY virality_score DESC, created_at DESC",
+            (ClipStatus.REJECTED.value, low, high, since.isoformat()),
+        ).fetchall()
+    return [_from_row(r) for r in rows if Path(r["edited_path"]).is_file()]
+
+
+def get_decisions(db_path: str | Path, decision: str, limit: int) -> list[tuple[Clip, str | None]]:
+    """Your newest approve/reject decisions (latest one per clip) with the clip and your note."""
+    with connect(db_path) as conn:
+        rows = conn.execute(
+            "SELECT c.*, f.note AS fb_note FROM feedback f JOIN clips c ON c.id = f.clip_id "
+            "WHERE f.id IN (SELECT MAX(id) FROM feedback WHERE decision IN ('approved', 'rejected') "
+            "               GROUP BY clip_id) "
+            "AND f.decision = ? AND c.title IS NOT NULL ORDER BY f.id DESC LIMIT ?",
+            (decision, limit),
+        ).fetchall()
+    return [(_from_row(r), r["fb_note"]) for r in rows]
+
+
+def get_created_since(db_path: str | Path, since: datetime) -> list[Clip]:
+    with connect(db_path) as conn:
+        rows = conn.execute("SELECT * FROM clips WHERE created_at >= ? ORDER BY created_at",
+                            (since.isoformat(),)).fetchall()
+    return [_from_row(r) for r in rows]
+
+
+def latest_feedback_value(db_path: str | Path, clip_id: str, decision: str) -> float | None:
+    with connect(db_path) as conn:
+        row = conn.execute("SELECT value FROM feedback WHERE clip_id = ? AND decision = ? "
+                           "ORDER BY id DESC LIMIT 1", (clip_id, decision)).fetchone()
+    return row[0] if row else None

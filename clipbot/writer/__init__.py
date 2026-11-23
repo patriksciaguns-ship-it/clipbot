@@ -22,6 +22,7 @@ from clipbot.writer import frames as frame_grabber
 from clipbot.writer.canned import canned_reply
 from clipbot.writer.parse import parse_reply
 from clipbot.writer.prompt import SYSTEM_PROMPT, build_retry_message, build_user_content
+from clipbot.writer.taste import taste_section
 
 __all__ = ["write_clip"]
 
@@ -71,7 +72,8 @@ async def write_clip(clip_id: str, cfg: Config, *, offline: bool = False) -> Cli
     else:
         if not cfg.secrets.anthropic_api_key:
             return _fail(cfg, clip_id, "ANTHROPIC_API_KEY is not set (add it to .env, or run with offline=True)")
-        ask = _claude_asker(_get_client(cfg.secrets.anthropic_api_key), cfg.writer_model)
+        ask = _claude_asker(_get_client(cfg.secrets.anthropic_api_key), cfg.writer_model,
+                            system_prompt(cfg))
         frames = await frame_grabber.extract_frames(clip.edited_path)
 
     try:
@@ -79,7 +81,9 @@ async def write_clip(clip_id: str, cfg: Config, *, offline: bool = False) -> Cli
     except WriterError as e:
         return _fail(cfg, clip_id, str(e))
 
-    keep = not result["spoiler"] and result["virality_score"] >= cfg.thresholds.min_virality
+    # Trim everything worth a look: clips that pass, and near misses you may rescue from the dashboard.
+    keep = not result["spoiler"] and result["virality_score"] >= min(cfg.thresholds.min_virality,
+                                                                    cfg.thresholds.near_miss_min)
     if keep and result["cut"] and clip.edited_path:
         await cutter.apply_cut(clip.edited_path, *result["cut"])
     return _decide_and_save(cfg, clip, result)
@@ -105,23 +109,29 @@ async def _get_valid_result(clip: Clip, ask, frames: list[tuple[float, str]] | N
     raise WriterError("invalid reply twice: " + "; ".join(errors))
 
 
-def _claude_asker(client, model: str):
+def system_prompt(cfg: Config) -> str:
+    """The scoring rules plus what the owner has posted and rejected so far."""
+    taste = taste_section(cfg.db_path)
+    return f"{SYSTEM_PROMPT}\n{taste}\n" if taste else SYSTEM_PROMPT
+
+
+def _claude_asker(client, model: str, system: str = SYSTEM_PROMPT):
     async def ask(messages: list[dict]) -> str:
-        response = await _create_with_retry(client, model, messages)
+        response = await _create_with_retry(client, model, messages, system)
         if getattr(response, "stop_reason", None) == "refusal":
             raise WriterError("Claude declined to answer (stop_reason=refusal)")
         return "".join(b.text for b in response.content if getattr(b, "type", None) == "text")
     return ask
 
 
-async def _create_with_retry(client, model: str, messages: list[dict]):
+async def _create_with_retry(client, model: str, messages: list[dict], system: str = SYSTEM_PROMPT):
     """One API call, retried once after a short pause if it errors."""
     for attempt in (1, 2):
         try:
             return await client.messages.create(
                 model=model,
                 max_tokens=MAX_TOKENS,
-                system=SYSTEM_PROMPT,
+                system=system,
                 messages=messages,
                 output_config={"effort": EFFORT},
             )
