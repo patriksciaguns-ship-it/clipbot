@@ -136,7 +136,10 @@ Some channels only let subscribers/VIPs make clips, so Twitch answers "User not 
 clips". For those, ClipBot records the stream itself: it keeps the last 60 seconds on disk
 (`clips/rec/<channel>/`, ~25 MB, overwritten in a loop, 720p ≈ 3 Mbps download per live channel) and
 cuts the clip from that when chat spikes. Set `record: true` on a streamer to do this from launch;
-ClipBot also switches a channel to recording automatically the first time Twitch refuses a clip.
+ClipBot also switches a channel to recording automatically the first time Twitch refuses a clip,
+and remembers it in `clips/rec/blocked.txt` so it records that channel from every launch. A channel
+that is being recorded never falls back to asking Twitch. If the stream stalls (Wi-Fi drop), the
+recording restarts itself after 30 seconds without new video.
 
 ### From a Twitch VOD / YouTube link
 
@@ -153,6 +156,34 @@ The writer sends Claude the transcript, the chat around the moment, and a timest
 and picks the part to keep (usually 12-20s starting just before the payoff); the video is trimmed
 to that before it reaches the review queue.
 
+**It learns your taste.** Each time, Claude also sees your 12 newest posted and 12 newest rejected
+clips (its old score, title and reason, plus your reject note). So a 7 comes to mean "you'd post
+this", and every Approve / Reject / note makes the next scores better. Code: `clipbot/writer/taste.py`.
+
+**Near misses.** Clips scored from `near_miss_min` (6) up to just under `min_virality` (7) that
+aren't spoilers are trimmed too and kept on the dashboard's **Near misses** tab for 3 days.
+**Rescue** moves one into the review queue; **Not good** hides it. Both count as your taste.
+
+## Editing
+
+Every clip is 1080x1920: gameplay on top and the facecam below (or the whole frame on a blurred
+background when the streamer has no facecam), with word-by-word captions. The word being spoken is
+bigger and yellow, and each new group of words pops in. Once Claude has picked the cut, the clip
+gets, in the same re-encode as the trim:
+- **Hook title** (`hook_title: true`): the title in a bold box for the first ~3 seconds.
+- **Punch-in** (`punch_zoom: true`): a quick 12% zoom on the payoff second Claude marks, then back.
+
+Set either to `false` in `config.yaml` to turn it off. If an effect ever fails, the clip is just
+trimmed as before.
+
+**Facecam guard.** Streamers move their webcam. Before the facecam layout is used, a face detector
+(OpenCV YuNet, model in `clipbot/editor/models/`) checks 5 frames of the facecam crop. No face in any
+of them: the clip uses the blurred layout and the **Report** tab says so. To check every streamer's
+crop against their newest clip (with preview images to re-measure from):
+```bash
+./venv/bin/python scripts/check_facecams.py
+```
+
 ## Making clips from your own video
 
 On the dashboard, open **Make clips from a video**, pick the file and whose stream it is
@@ -165,6 +196,18 @@ On the dashboard, open **Make clips from a video**, pick the file and whose stre
 They go through the normal editor and writer and show up in the review queue. Nothing is posted
 without your approval. The uploaded file is deleted once the clips are cut. Reload the page to
 see progress. A 3-hour VOD takes a while (whisper + about 36 Claude calls, well under $1).
+
+## Dashboard tabs
+
+- **All / one per channel:** the review queue (7+ clips) - approve, edit, reject.
+- **Near misses:** 6-6.9 clips you can rescue.
+- **Make clips:** clips from VOD/YouTube links or your own video files.
+- **Report:** the last 12 hours / day / 3 days / week: clips made, how they scored, best clip per
+  streamer, facecam warnings, what failed.
+- **Analytics:** subscribers, views and likes for each YouTube channel and each video, with
+  ClipBot's score next to real views. A channel logged in before analytics existed only has upload
+  permission: press **Log in to show stats** once (opens Google in this Mac's browser; uploading
+  keeps working).
 
 ## Disk space
 
