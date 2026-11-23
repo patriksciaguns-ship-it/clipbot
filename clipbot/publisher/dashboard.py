@@ -16,6 +16,7 @@ from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadF
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 
 from clipbot import db, uploads
+from clipbot.editor import facecam
 from clipbot.config import Config
 from clipbot.models import Clip, ClipStatus
 from clipbot.publisher import analytics, safety
@@ -432,6 +433,14 @@ def render_report_page(cfg: Config, hours: int = 12) -> str:
   <span class="score{" near" if c.virality_score < t.min_virality else ""}">{c.virality_score:.1f}</span>
 </div>""")
 
+    cams = facecam.warnings(cfg.clips_dir)
+    if cams:
+        parts.append("<h2>Facecam check</h2>")
+        parts += [f'<div class="mini"><div class="job"><b>{esc(s)}</b><br><span class="muted">No face in the facecam '
+                  f'area in the last {w.get("misses", 0)} clip{"s" if w.get("misses", 0) != 1 else ""}: they used '
+                  f'the blurred layout. If the cam moved, re-measure it '
+                  f'(<code>scripts/check_facecams.py</code>).</span></div></div>'
+                  for s, w in sorted(cams.items())]
     if failed:
         reasons = Counter(_failure_kind(c.reason) for c in failed)
         parts.append("<h2>What went wrong</h2>")

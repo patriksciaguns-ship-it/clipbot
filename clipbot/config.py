@@ -82,6 +82,8 @@ class Config:
     clips_dir: str = "clips"
     writer_model: str = "claude-sonnet-5-5"
     enable_youtube: bool = True
+    hook_title: bool = True                     # show the title big for the first ~3s of each clip
+    punch_zoom: bool = True                     # quick zoom-in on the moment Claude marks as the payoff
     enable_tiktok: bool = False
     enable_instagram: bool = False
     secrets: Secrets = field(default_factory=Secrets)

@@ -19,6 +19,9 @@ BLACK = "&H00000000"
 OUTLINE = 7
 WORDS_PER_LINE = 3
 HOLD_AFTER_LAST_WORD = 0.4   # keep the last word of a group on screen a bit longer
+ACTIVE_SCALE = 118           # the word being spoken is drawn this % big (and yellow)
+POP_FROM = 80                # a new group of words pops in from this % to full size...
+POP_MS = 90                  # ...over this many milliseconds
 
 # Center of the caption block, in the 1080x1920 frame. 1152 = seam between gameplay and
 # facecam (60%). Safe for TikTok/Shorts UI: well below the top 10%, above the bottom 20%.
@@ -106,7 +109,8 @@ def group_words(words: list[Word], size: int = WORDS_PER_LINE) -> list[list[Word
 
 
 def build_ass(words: list[Word], caption_y: int = CAPTION_Y) -> str:
-    """Show up to 3 words at a time; the word being spoken is yellow, the rest white."""
+    """Show up to 3 words at a time; the word being spoken is bigger and yellow, the rest white.
+    Each new group pops in (quick scale-up) so the captions feel punchy."""
     header = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: 1080
@@ -135,10 +139,12 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                     end = min(end, next_group_start)
             end = max(end, start + 0.05)
             parts = [
-                (f"{{\\c{YELLOW}}}{escape_ass_text(w.text)}{{\\c{WHITE}}}" if j == i
+                (f"{{\\c{YELLOW}\\fscx{ACTIVE_SCALE}\\fscy{ACTIVE_SCALE}}}{escape_ass_text(w.text)}"
+                 f"{{\\c{WHITE}\\fscx100\\fscy100}}" if j == i
                  else escape_ass_text(w.text))
                 for j, w in enumerate(group)
             ]
-            text = f"{{\\pos(540,{caption_y})}}" + " ".join(parts)
+            pop = (f"\\fscx{POP_FROM}\\fscy{POP_FROM}\\t(0,{POP_MS},\\fscx100\\fscy100)" if i == 0 else "")
+            text = f"{{\\pos(540,{caption_y}){pop}}}" + " ".join(parts)
             lines.append(f"Dialogue: 0,{ass_time(start)},{ass_time(end)},Caption,,0,0,0,,{text}")
     return header + "\n".join(lines) + "\n"

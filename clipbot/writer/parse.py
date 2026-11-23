@@ -82,6 +82,10 @@ def shorten_title(title: str, limit: int = MAX_TITLE_LEN) -> str:
     return cut[:limit].rstrip(" ,;:-–—&|/")
 
 
+def _number(value) -> float | None:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
 def parse_reply(text: str, streamer: str, *, trim_title: bool = False) -> tuple[dict | None, list[str]]:
     """Extract + validate. Returns (clean_data, []) on success or (None, errors) on failure.
     trim_title=True shortens an over-long title instead of rejecting it (used on the last attempt)."""
@@ -102,5 +106,6 @@ def parse_reply(text: str, streamer: str, *, trim_title: bool = False) -> tuple[
         "reason": " ".join(data["reason"].split()),  # force one line
         "spoiler": data["spoiler"],
         "cut": (float(data["cut_start"]), float(data["cut_end"])) if "cut_start" in data else None,
+        "moment": _number(data.get("moment_at")),
     }
     return clean, []

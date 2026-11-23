@@ -18,6 +18,7 @@ from clipbot import db
 from clipbot.config import Config
 from clipbot.models import Clip, ClipStatus
 from clipbot.writer import cut as cutter
+from clipbot.writer import finish as finisher
 from clipbot.writer import frames as frame_grabber
 from clipbot.writer.canned import canned_reply
 from clipbot.writer.parse import parse_reply
@@ -84,8 +85,12 @@ async def write_clip(clip_id: str, cfg: Config, *, offline: bool = False) -> Cli
     # Trim everything worth a look: clips that pass, and near misses you may rescue from the dashboard.
     keep = not result["spoiler"] and result["virality_score"] >= min(cfg.thresholds.min_virality,
                                                                     cfg.thresholds.near_miss_min)
-    if keep and result["cut"] and clip.edited_path:
-        await cutter.apply_cut(clip.edited_path, *result["cut"])
+    if keep and clip.edited_path:
+        if cfg.hook_title or cfg.punch_zoom:
+            await finisher.finish(clip.edited_path, result["cut"], result["title"], result.get("moment"),
+                                  hook=cfg.hook_title, zoom=cfg.punch_zoom)
+        elif result["cut"]:
+            await cutter.apply_cut(clip.edited_path, *result["cut"])
     return _decide_and_save(cfg, clip, result)
 
 

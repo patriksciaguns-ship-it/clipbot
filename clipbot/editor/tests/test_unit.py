@@ -38,11 +38,12 @@ def test_build_ass_style_and_events():
     assert len(events) == 4                    # one event per word
     # Word 1 of group 1: shown until word 2 starts, word 1 highlighted yellow.
     assert events[0].startswith("Dialogue: 0,0:00:00.00,0:00:00.50,Caption")
-    assert "{\\c&H0000FFFF}OH{\\c&H00FFFFFF} MY GOD" in events[0]
-    assert "{\\pos(540,1152)}" in events[0]
+    assert "{\\c&H0000FFFF\\fscx118\\fscy118}OH{\\c&H00FFFFFF\\fscx100\\fscy100} MY GOD" in events[0]
+    assert "{\\pos(540,1152)\\fscx80\\fscy80\\t(0,90,\\fscx100\\fscy100)}" in events[0]   # group pops in
+    assert "\\t(" not in events[1]                                                          # only once per group
     # Last word of a group holds 0.4s but never overlaps the next group.
     assert ",0:00:00.90,0:00:01.70," in events[2]
-    assert "OH MY {\\c&H0000FFFF}GOD" in events[2]
+    assert "OH MY {\\c&H0000FFFF\\fscx118\\fscy118}GOD" in events[2]
     # Last word of the clip: end + 0.4.
     assert ",0:00:02.00,0:00:02.90," in events[3]
 

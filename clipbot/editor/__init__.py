@@ -11,7 +11,7 @@ from pathlib import Path
 
 from clipbot import db
 from clipbot.config import Config
-from clipbot.editor import captions, ffmpeg
+from clipbot.editor import captions, facecam, ffmpeg
 from clipbot.models import ClipStatus
 
 log = logging.getLogger(__name__)
@@ -59,6 +59,15 @@ async def _render(clip_id: str, src: Path, streamer: str, cfg: Config) -> tuple[
 
     streamer_cfg = cfg.streamer(streamer)
     crop = streamer_cfg.facecam if streamer_cfg else None
+    if crop:
+        # Streamers move their cam: never put browser or gameplay where the face should be.
+        has_face = await facecam.crop_has_face(src, crop, info, start, duration)
+        if has_face is not None:
+            facecam.record(cfg.clips_dir, streamer, has_face)
+        if has_face is False:
+            log.warning("clip %s: no face in %s's facecam crop, using the blurred layout "
+                        "(re-measure with scripts/check_facecams.py if this keeps happening)", clip_id, streamer)
+            crop = None
 
     cfg.edited_dir.mkdir(parents=True, exist_ok=True)
     out_path = (cfg.edited_dir / f"{clip_id}.mp4").resolve()

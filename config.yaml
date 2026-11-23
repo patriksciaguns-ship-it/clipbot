@@ -13,7 +13,7 @@ streamers:
     permission: true
     record: true                                   # Twitch won't clip this channel for us -> record it ourselves
     min_viewers: 1000
-    facecam: {x: 0, y: 540, w: 368, h: 292}       # measured 2026-11-18, bottom-left
+    facecam: {x: 0, y: 0, w: 432, h: 336}         # top-left, re-measured 2026-11-24 (was bottom-left)
   - twitch_login: jasontheween
     permission: true
     min_viewers: 1000
@@ -33,7 +33,7 @@ streamers:
   - twitch_login: zackrawrr
     permission: true
     min_viewers: 1000
-    facecam: {x: 0, y: 0, w: 486, h: 414}         # top-left
+    facecam: {x: 0, y: 666, w: 560, h: 414}       # bottom-left, re-measured 2026-11-24 (cam moved from top-left)
   - twitch_login: ohnepixel
     permission: true
     min_viewers: 1000
@@ -68,7 +68,7 @@ streamers:
     permission: true
     record: true                                   # Twitch won't clip this channel for us -> record it ourselves
     min_viewers: 1000
-    facecam: {x: 0, y: 0, w: 384, h: 286}         # top-left
+    facecam: {x: 1600, y: 380, w: 320, h: 288}    # bottom-right, re-measured 2026-11-24 (was top-left)
   - twitch_login: vanosscrew
     permission: true
     min_viewers: 1000
@@ -96,6 +96,10 @@ clips_dir: clips
 writer_model: claude-sonnet-5-5
 
 enable_youtube: true      # uploads to YouTube Shorts only when you tap Approve
+
+# Editing (2026-11-24): set false to turn an effect off for new clips
+hook_title: true          # the title in a bold box for the first ~3 seconds
+punch_zoom: true          # quick zoom-in on the payoff moment Claude picks
 
 # Each clip goes to the channel whose `streamers` list has its streamer.
 # A channel with no `streamers` list is the catch-all for everyone not listed elsewhere.
